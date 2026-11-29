@@ -41,6 +41,8 @@ export interface Trigger {
    * a source may read them from the request that arrives, and the ticket they start keeps them (see `capabilities.ts`).
    */
   tools?: string[]
+  /** The worker route this trigger pins on its ticket; absent triggers inherit the shared executor model. */
+  model?: { provider: string; model: string; reasoningEffort?: string }
 }
 
 /** Where a trigger went after intake; it grants nothing, but decides who decides a person's follow-up (see `followupOwners`). */
@@ -295,6 +297,8 @@ export interface Ticket {
   tools?: string[]
   /** What its workers asked for beyond `tools`, oldest first, for the main Session to decide; carrying one grants nothing. */
   toolRequests?: ToolRequest[]
+  /** A route fixed for this ticket alone, independent of later shared executor changes. */
+  model?: { provider: string; model: string; reasoningEffort?: string }
   mandate: Mandate
   /** The Channels of the messages it was accepted from, which its replies go to. */
   channels: ChannelRef[]
