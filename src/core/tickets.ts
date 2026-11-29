@@ -51,6 +51,7 @@ export class Tickets extends EnginePart {
     // decision may declare them too. Nothing is granted here: the tools are fixed on the ticket and applied where it runs.
     const declared = outcome.tools ?? primary?.tools
     if (declared?.length) ticket.tools = [...declared]
+    if (primary?.model) ticket.model = { ...primary.model }
     const assignment = this.newAssignment(ticket)
     this.repo.tickets.save(ticket)
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)

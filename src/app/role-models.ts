@@ -1,6 +1,6 @@
 /** Resolves a role's configured model for each Session as it starts, leaving a route the Session already took as is. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection, ModelSelectionRef } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
 
@@ -26,6 +26,39 @@ const supersedesRoute = (events: readonly { type: string; data: unknown }[]): bo
   const header = events.find(event => event.type === 'session/header')?.data as { parentSession?: string; fork?: string } | undefined
   return !header?.parentSession && !header?.fork && selection === events[0]
 }
+/**
+ * Routes a Session's steps onto the route the plugin selected for it. The host's selection hook answers for every Session
+ * with one shared `current`, so a step of this Session may be handed a route it was not prepared with, which the loop
+ * refuses ("use agent.model.select() before step preparation"). This hook runs after it and answers only for its own Agent,
+ * with the route that step prepared; until the plugin's seed is retired, it answers that seed alone.
+ */
+function useRoleModel(agent: Agent, seed: ModelSelection, route: ModelSelectionRef & { seeded: boolean }): () => void {
+  const own = (selection: ModelSelection | undefined): ModelSelection | undefined =>
+    selection !== undefined && (route.seeded || selection === route.current) ? selection : undefined
+  const disposers = [
+    agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
+      const selected = own(route.current)
+      const assembled = await next()
+      if (selected) {
+        route.assembled = selected
+        if (selected !== seed) route.seeded = false
+      }
+      return selected
+        ? { ...assembled, variables: { ...assembled.variables, provider: selected.provider, model: selected.model } }
+        : assembled
+    }, { prepend: true }),
+    agent.ctx.on('agent/request', async (_payload, next) => {
+      const selected = own(route.assembled)
+      if (!selected) return next()
+      // Everything else comes from the request's own proposal, so `agent/request` still proposes controls such as maxTokens.
+      const proposed = await next()
+      const { reasoningEffort: _inherited, ...others } = proposed
+      return { ...others, provider: selected.provider, model: selected.model,
+        ...(selected.reasoningEffort === undefined ? {} : { reasoningEffort: selected.reasoningEffort }) }
+    }, { prepend: true }),
+  ]
+  return () => disposers.forEach(dispose => dispose())
+}
 
 /**
  * Apply a role's configured model to a Session: seed it on a brand-new one before its first request, and on an existing one
@@ -34,41 +67,39 @@ const supersedesRoute = (events: readonly { type: string; data: unknown }[]): bo
  * Session's own turn, and a selection the Session carried into this one, are kept.
  */
 export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null, changed = false): Promise<void> {
-  if (!model) return
   const events = agent.session.snapshotEvents()
   const selection = events.find(event => event.type === 'model/selection')
-  if (changed && (selection || agent.session.requestHeader()) && supersedesRoute(events)) {
+  if (model && changed && (selection || agent.session.requestHeader()) && supersedesRoute(events)) {
     const current = await resolveRoleModel(ctx, model)
     const running = events.filter(event => event.type === 'model/selection').at(-1)?.data as ModelSelection | undefined
       ?? agent.session.requestHeader()?.config
-    if (running && sameRoute(running, current)) return
-    // Not the initial request: the seed below leaves a running Session's routing alone.
+    // A changed effort alone moves the Session as well: max and high are different work, not the same route.
+    if (running && sameRoute(running, current) && running.reasoningEffort === current.reasoningEffort) return
     agent.session.append('model/selection', current)
     await ctx.sessionPersistence.flush()
     return
   }
   if (agent.session.requestHeader() || selection) return
+  if (!model) return
   const selected = await resolveRoleModel(ctx, model)
   // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
   agent.session.append('model/selection', selected)
-  let initial = true
-  let assembled: ModelSelection | undefined
+  const route: ModelSelectionRef & { seeded: boolean } = { current: selected, assembled: undefined, seeded: true }
+  // A step keeps the route it captured at prompt assembly: a later selection moves the Session's next step, never the current
+  // one, and the loop refuses a request that would leave its prepared route — an effort included.
+  agent.ctx.effect(() => useRoleModel(agent, selected, route))
   agent.ctx.effect(() => {
     const disposers = [
       agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
-        const selection = initial ? selected : undefined
         const result = await next()
-        assembled = selection
-        return selection ? { ...result, variables: { ...result.variables, provider: selection.provider, model: selection.model } } : result
-      }, { prepend: true }),
-      agent.ctx.on('agent/request', async (_payload, next) => {
-        const result = await next()
-        if (!assembled) return result
-        const { reasoningEffort: _inherited, ...rest } = result
-        return { ...rest, ...assembled }
+        return { ...result, variables: { ...result.variables, provider: selected.provider, model: selected.model } }
       }, { prepend: true }),
       ctx.on('session/event', (session, event) => {
-        if (session === agent.session && (event.type === 'request/header' || event.type === 'model/selection')) initial = false
+        if (session !== agent.session || event.type !== 'model/selection') return
+        const next = event.data as ModelSelection | undefined
+        // The Session ran under the seed, so the Plugin no longer answers for its steps; a person's pick does.
+        if (next === selected) route.seeded = false
+        else if (next) { route.current = next; route.seeded = true }
       }),
     ]
     return () => disposers.forEach(dispose => dispose())

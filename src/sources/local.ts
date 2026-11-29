@@ -13,6 +13,16 @@ const SOURCE = 'local'
 /** A file whose name ends with this suffix is a task; its text becomes the Trigger text. */
 const TASK_SUFFIX = '.task.md'
 const DEFAULT_INTERVAL = 60
+/** A task may pin its own worker route with `worker-model: provider/model[/effort]`. */
+export const routeOf = (text: string): { provider: string; model: string; reasoningEffort?: string } | undefined => {
+  const line = text.split('\n').map(item => item.trim()).find(item => item.toLowerCase().startsWith('worker-model:'))
+  if (!line) return
+  const parts = line.slice(line.indexOf(':') + 1).trim().split('/').map(part => part.trim())
+  const provider = parts.shift()
+  const reasoningEffort = parts.length > 1 && /^(auto|off|low|medium|high|max|xhigh)$/i.test(parts.at(-1)!) ? parts.pop() : undefined
+  const model = parts.join('/')
+  return provider && model ? { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) } : undefined
+}
 
 /**
  * The `tools: <capability or tool>, ...` line a task file may carry once: the tools the ticket it starts declares beyond the
@@ -101,7 +111,8 @@ async function pollRound(ctx: SourceContext, signal: AbortSignal): Promise<void>
     // Write the cursor after receive so a crash mid-round re-delivers rather than drops the task (at-least-once).
     await ctx.receive({ id: key('local-task', file, hash), source: SOURCE, threads: [{ source: SOURCE, id: file }],
       actor: { source: SOURCE, id: 'local' }, human: true, at: started, text, addressed: 'direct', meta: {},
-      ...(toolsOf(text) ? { tools: toolsOf(text)! } : {}) })
+      ...(toolsOf(text) ? { tools: toolsOf(text)! } : {}),
+      ...(routeOf(text) ? { model: routeOf(text)! } : {}) })
     ctx.threads.describe(`${SOURCE}:${file}`, { label: file })
     ctx.state.set(KV.local.seen(file), { hash })
   }
