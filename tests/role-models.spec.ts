@@ -96,6 +96,16 @@ it('keeps the configured effort on every step of the Session, whatever effort th
   expect(host.assembled?.reasoningEffort).toBe(ReasoningEffortId('high'))
   expect(await request()).toEqual({ provider: 'worker', model: 'max-model', reasoningEffort: 'max' })
 })
+it.each(['header', 'selection'])('reinstalls the pinned effort when resuming an existing %s', async kind => {
+  const { ctx, agent, host, request, record } = await fixture()
+  const selected = { provider: 'magpie', model: 'aws-quick/smart', reasoningEffort: ReasoningEffortId('high') }
+  if (kind === 'header') record(selected)
+  else agent.session.append('model/selection', selected)
+  Object.defineProperty(host, 'current', { value: { provider: 'host', model: 'default' }, configurable: true })
+  await initializeRoleModel(ctx, agent, selected, true)
+  await ctx.systemPrompt.assemble()
+  expect(await request()).toEqual(selected)
+})
 it('keeps the model a person picked in the Session before a settings change reached it', async () => {
   const { ctx, agent, resolve, record } = await fixture()
   await initializeRoleModel(ctx, agent, { provider: 'worker', model: 'old' })

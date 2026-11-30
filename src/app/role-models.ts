@@ -69,21 +69,27 @@ function useRoleModel(agent: Agent, seed: ModelSelection, route: ModelSelectionR
 export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null, changed = false): Promise<void> {
   const events = agent.session.snapshotEvents()
   const selection = events.find(event => event.type === 'model/selection')
+  let selected: ModelSelection | undefined
+  let appended = false
   if (model && changed && (selection || agent.session.requestHeader()) && supersedesRoute(events)) {
     const current = await resolveRoleModel(ctx, model)
     const running = events.filter(event => event.type === 'model/selection').at(-1)?.data as ModelSelection | undefined
       ?? agent.session.requestHeader()?.config
     // A changed effort alone moves the Session as well: max and high are different work, not the same route.
-    if (running && sameRoute(running, current) && running.reasoningEffort === current.reasoningEffort) return
-    agent.session.append('model/selection', current)
-    await ctx.sessionPersistence.flush()
-    return
+    if (!running || !sameRoute(running, current) || running.reasoningEffort !== current.reasoningEffort) {
+      agent.session.append('model/selection', current)
+      appended = true
+    }
+    selected = current
   }
-  if (agent.session.requestHeader() || selection) return
+  if (!selected && (agent.session.requestHeader() || selection)) return
   if (!model) return
-  const selected = await resolveRoleModel(ctx, model)
-  // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
-  agent.session.append('model/selection', selected)
+  if (!selected) {
+    selected = await resolveRoleModel(ctx, model)
+    // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
+    agent.session.append('model/selection', selected)
+    appended = true
+  }
   const route: ModelSelectionRef & { seeded: boolean } = { current: selected, assembled: undefined, seeded: true }
   // A step keeps the route it captured at prompt assembly: a later selection moves the Session's next step, never the current
   // one, and the loop refuses a request that would leave its prepared route — an effort included.
@@ -104,5 +110,5 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
     ]
     return () => disposers.forEach(dispose => dispose())
   })
-  await ctx.sessionPersistence.flush()
+  if (appended) await ctx.sessionPersistence.flush()
 }
