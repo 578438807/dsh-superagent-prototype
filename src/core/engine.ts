@@ -125,6 +125,7 @@ export class Engine {
    * @throws UserError when the ticket is unknown.
    */
   requestStatus(ticketId: string): boolean { return this.repo.atomic(() => this.tickets.requestStatus(ticketId)) }
+  stallNudge(ticketId: string): boolean { return this.repo.atomic(() => this.tickets.stallNudge(ticketId)) }
   /**
    * Queue a message for the Channel its purpose names: an acknowledgement or an answer goes where the person's message was
    * written, attention where the message that raised the question was, else, like a result, to the conversation the ticket

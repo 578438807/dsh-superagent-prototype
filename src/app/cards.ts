@@ -1,6 +1,6 @@
 /** Compact, bounded model-facing projections of triggers, tickets, threads, and decisions; full texts stay behind readable resources. */
 import { latestReport, reasonText, threadKey, ticketStage, type Decision, type Mandate, type Thread, type Ticket, type TicketInput,
-  type Trigger, type TriggerDisposition } from '../core/index.ts'
+  type Trigger, type TriggerDisposition, type WorkerStall } from '../core/index.ts'
 import { pullOf } from '../sources/github-pull.ts'
 import { batchLine, inputResource } from '../executor/dsh.ts'
 
@@ -23,16 +23,17 @@ function cardState(ticket: Ticket): TicketCardState {
   if (stage.stage === 'person') return `person/${stage.action}`
   return stage.stage === 'idle' ? 'idle' : stage.stage === 'working' && stage.action ? 'working/queued' : 'working'
 }
-export function ticketCard(ticket: Ticket) {
+export function ticketCard(ticket: Ticket, stall?: WorkerStall) {
   const ended = ticket.ended && { at: ticket.ended.at, by: ticket.ended.by, reason: ticket.ended.reason ?? ticket.ended.outcome }
   const { attention } = ticket
-  return { ticket_id: ticket.id, title: ticket.title, state: cardState(ticket), strength: ticket.mandate.strength,
+  return { ticket_id: ticket.id, title: ticket.title, state: stall ? 'idle' : cardState(ticket), strength: ticket.mandate.strength,
+    ...(stall ? { stall } : {}),
     ...(pullOf(ticket) ? { pr_number: pullOf(ticket) } : {}), ...(ended ? { ended } : {}),
     ...(attention ? { attention: { question: attention.question, ...attention.triggerId ? { trigger_id: attention.triggerId } : {} } } : {}),
     ...(ticket.tools?.length ? { tools: ticket.tools } : {}),
     ...(ticket.toolRequests?.length ? { tool_requests: ticket.toolRequests.map(({ tool, capability, reason, at }) => ({ tool,
       ...(capability ? { capability } : {}), reason, at })) } : {}),
-    preview: preview(latestReport(ticket)?.summary ?? ''), read: `ticket/${ticket.id}` }
+    preview: stall ? `running but ${stall.minutes} minutes without a report` : preview(latestReport(ticket)?.summary ?? ''), read: `ticket/${ticket.id}` }
 }
 /** Strips `policyVersion`, an internal hash that callers never query by. */
 const mandateOf = ({ policyVersion: _version, ...mandate }: Mandate) => mandate
@@ -60,9 +61,9 @@ export function newestPage<T, L>(items: readonly T[], offset: number, size: numb
 }
 export interface TicketThread { thread: string; context?: true; bound?: true }
 /** Projects a ticket with its linked triggers, threads, and first pages of assignments and inputs, omitting decision IDs for workers. */
-export function ticketDetails(ticket: Ticket, threads: TicketThread[], batch: readonly Trigger[], worker = false) {
+export function ticketDetails(ticket: Ticket, threads: TicketThread[], batch: readonly Trigger[], worker = false, stall?: WorkerStall) {
   // Drop card preview because the latest report's preview is already shown on the first assignment entry.
-  const { preview: _preview, ...card } = ticketCard(ticket)
+  const { preview: _preview, ...card } = ticketCard(ticket, stall)
   return { ...card, trigger_id: ticket.origin.triggerId, ...batch.length ? { batch: batch.map(batchLine) } : {},
     ...worker ? {} : { decision_id: ticket.decisionId }, threads, directory: ticket.execution?.directory,
     scope: ticket.mandate.scope, requested_by: ticket.mandate.actor.id,
@@ -95,5 +96,5 @@ export function textPage(resource: string, text: string, offset: number, limit: 
 }
 export function relatedTickets(tickets: readonly Ticket[]) {
   const order = [...tickets].sort((a, b) => Number(!a.ended) === Number(!b.ended) ? b.createdAt.localeCompare(a.createdAt) : a.ended ? 1 : -1)
-  return { related_tickets: order.slice(0, 8).map(ticketCard), tickets_total: tickets.length }
+  return { related_tickets: order.slice(0, 8).map(ticket => ticketCard(ticket)), tickets_total: tickets.length }
 }

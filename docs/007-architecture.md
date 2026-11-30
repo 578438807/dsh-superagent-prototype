@@ -413,6 +413,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
+| `tests/stall.spec.ts` | The worker-stall deadline, its real report-less turn fixture, and the busy-worker and person-handoff exemptions |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/schedule.spec.ts` | Run windows: day and time membership, and `minutesUntilClosed` |
 | `tests/cron.spec.ts` | The Cron Source: fires, loop rounds inside a window, round gating and backoff, and the health it reports |

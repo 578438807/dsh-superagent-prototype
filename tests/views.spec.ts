@@ -8,7 +8,7 @@ import { SourceRegistry } from '../src/sources/registry.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { snapshot, threadSummary, ticketSummary, triggerView } from '../src/app/views/records.ts'
-import { basisFacts, ticketDetail } from '../src/app/views/tickets.ts'
+import { basisFacts, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
 import { threadDetail } from '../src/app/views/threads.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
 import { overview } from '../src/app/views/overview.ts'
@@ -19,7 +19,7 @@ import { feishuLink } from '../src/sources/feishu-channel.ts'
 import { feishuChannel, feishuTriggerId } from '../src/sources/feishu-trigger.ts'
 import { githubLink } from '../src/sources/github-channel.ts'
 import { githubChannel } from '../src/sources/github-trigger.ts'
-import { followupOwners, type ChannelRef } from '../src/core/index.ts'
+import { followupOwners, workerStall, type ChannelRef, type Ticket } from '../src/core/index.ts'
 
 let directory: string
 let store: Store
@@ -131,6 +131,30 @@ it('follows the Ticket\'s stage: a blocked Ticket a person answered since is wor
   expect(answered).toMatchObject({ stage: 'working', actions: { retry: false } })
   expect(answered).not.toHaveProperty('note')
   expect(ticketDetail(host, 't1')!.assignments[0]).not.toHaveProperty('turnEndedAt')
+})
+
+it('shows a stalled worker as idle with how long it has been quiet, and lists it for the heartbeat to see', () => {
+  // The executor's busy answer is false here: the turn ended and no background work is left. A busy worker is not stalled.
+  const host = { ...views(), stalled: (ticket: Ticket) => workerStall(ticket, false, 10, new Date(Date.parse(at) + 300 * 60_000)) }
+  for (const id of ['t1', 't2']) store.tickets.save({ id, title: id, decisionId: 'd', channels: [], undelivered: [], createdAt: at,
+    updatedAt: at,
+    mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'listed' }, actor: { source: 'feishu', id: 'ou_alice' }, scope: '' },
+    origin: { triggerId: 'e0', triggerIds: ['e0'] },
+    // t1 ended its turn without a report five hours ago; t2 is a healthy worker, quiet for one minute so far.
+    assignments: [{ id: `a-${id}`, state: 'running' as const, createdAt: at, startedAt: at,
+      idleAt: new Date(Date.parse(at) + (id === 't1' ? 0 : 299) * 60_000).toISOString() }], inputs: [] })
+  const stall = { since: at, minutes: 300 }
+  expect(ticketSummary(store.tickets.get('t1')!, host.stalled(store.tickets.get('t1')!))).toMatchObject({
+    stage: 'idle', stall, note: { text: 'running but 300 minutes without a report' } })
+  expect(ticketSummary(store.tickets.get('t2')!, host.stalled(store.tickets.get('t2')!))).toMatchObject({ stage: 'working' })
+  expect(ticketList(host, 'idle', 0, 50).items.map(row => row.id)).toEqual(['t1'])
+  expect(ticketList(host, 'working', 0, 50).items.map(row => row.id)).toEqual(['t2'])
+  expect(ticketList(host, 'open', 0, 50).items.map(row => row.id).sort()).toEqual(['t1', 't2'])
+  expect(ticketDetail(host, 't1')).toMatchObject({ stage: 'idle', stall })
+  const view = overview(host, {}, 'v1', { running: 1, queued: 0 })
+  expect(view.stalled).toEqual([expect.objectContaining({ id: 't1', stall })])
+  expect(view.problems).toEqual([expect.objectContaining({ kind: 'worker-stalled', ticket: { id: 't1', title: 't1' }, stalled: stall })])
+  expect(view.executor.idle).toBe(1)
 })
 
 it('does not show a follow-up that reached a ticket as waiting for an Eval, though an older version queued it', () => {

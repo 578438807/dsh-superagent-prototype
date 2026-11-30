@@ -4,8 +4,8 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { key, latestAssignment, latestReport, liveTicket, reportEnded, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
-import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
+import { key, latestAssignment, latestReport, liveTicket, reportEnded, runningAssignment, threadKey, waitsForPerson, workerStall } from '../core/index.ts'
+import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger, WorkerStall }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
@@ -593,13 +593,18 @@ export class DshExecutor implements Executor {
     }
   }
   /** Whether the worker of `ticketId` is loaded and does something this process can see: a turn that runs, or background work it keeps. */
-  private busy(ticketId: string): boolean {
+  busy(ticketId: string): boolean {
     const sessionId = workerSessionId(ticketId)
     const agent = this.host.context.agents.get(sessionId as SessionId)
     if (!agent) return false
     if (agent.status !== 'idle') return true
     // Background work of a worker that went idle, which a restart used to stop for a worker it wrongly took as dead.
     return this.settling.has(ticketId) || !!this.left.has(ticketId) || runningJobs(this.host.context, sessionId).length > 0
+  }
+  /** The quiet of a running worker whose last turn produced no handoff, or nothing when it is not stalled (see `workerStall`). */
+  stalled(ticketId: string, at = new Date()): WorkerStall | undefined {
+    const ticket = this.host.store.tickets.get(ticketId)
+    return ticket ? workerStall(ticket, this.busy(ticketId), this.host.store.settings().executor.stallMinutes, at) : undefined
   }
   /**
    * The role model this worker was launched with. The bundle's reload remounts this fiber while the workers go on, so only a
