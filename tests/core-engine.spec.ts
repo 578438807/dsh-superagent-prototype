@@ -1130,6 +1130,38 @@ describe('ticket commands', () => {
     expect(h.executor.stop).toHaveBeenCalledOnce()
     expect(h.executor.start).toHaveBeenLastCalledWith(expect.objectContaining({ id: ticketId }), retried.assignments[1])
   })
+
+  it('nudges a stalled worker for its status once per Assignment, and neither ends nor retries it', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    // Unlike requestStatus, a stalled worker has no report to wait on, so the nudge reaches it too.
+    expect(h.engine.requestStatus(ticketId)).toBe(false)
+    expect(h.engine.stallNudge(ticketId)).toBe(true)
+    // The heartbeat scans every open ticket each beat: the second call must not queue a second request.
+    expect(h.engine.stallNudge(ticketId)).toBe(false)
+    const input = h.repo.tickets.get(ticketId)!.inputs[0]!
+    expect(h.repo.tickets.get(ticketId)!.inputs).toHaveLength(1)
+    expect(input).toMatchObject({ id: `stall:${runningAssignment(h.repo.tickets.get(ticketId)!)!.id}`, kind: 'text',
+      text: expect.stringContaining('status-only') })
+    h.settle()
+    expect(h.delivered).toContainEqual([ticketId, input.id])
+    expect(runningAssignment(h.repo.tickets.get(ticketId)!)).toBeDefined()
+    expect(h.repo.tickets.get(ticketId)!.ended).toBeUndefined()
+    expect(h.executor.stop).not.toHaveBeenCalled()
+    // A new Assignment gets its own single nudge: the guard is per quiet run, not per ticket forever.
+    h.engine.report(ticketId, { state: 'failed', summary: 'broke' })
+    h.engine.retryTicket(ticketId); h.settle()
+    expect(h.engine.stallNudge(ticketId)).toBe(true)
+    expect(h.engine.stallNudge(ticketId)).toBe(false)
+    expect(h.repo.tickets.get(ticketId)!.inputs.filter(item => item.id.startsWith('stall:'))).toHaveLength(2)
+  })
+  it('does not nudge a ticket with nothing running', () => {
+    const h = harness()
+    expect(h.engine.stallNudge('missing')).toBe(false)
+    const ticketId = accepted(h).ticketId!
+    h.engine.report(ticketId, { state: 'ready', summary: 'done' })
+    expect(h.engine.stallNudge(ticketId)).toBe(false)
+  })
 })
 describe('failed deliveries', () => {
   it('forgets a failed delivery once a new Assignment takes over or the ticket ends', () => {

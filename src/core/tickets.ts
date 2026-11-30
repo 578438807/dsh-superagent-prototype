@@ -158,6 +158,18 @@ export class Tickets extends EnginePart {
     this.addInput(ticket, { id: `status:${ticketId}:${ticket.updatedAt}`, kind: 'text', text: STATUS_REQUEST, at: this.now() })
     return true
   }
+  /** Ask a stalled worker for status once per Assignment; repeated heartbeat scans leave it alone. */
+  stallNudge(ticketId: string): boolean {
+    // Nothing stored is nothing to nudge, not an error: the scan asks about whatever the view listed.
+    const ticket = this.repo.tickets.get(ticketId)
+    if (!ticket) return false
+    const running = runningAssignment(ticket)
+    if (!liveTicket(ticket) || !running) return false
+    const id = `stall:${running.id}`
+    if (ticket.inputs.some(input => input.id === id)) return false
+    this.addInput(ticket, { id, kind: 'text', text: STATUS_REQUEST, at: this.now() })
+    return true
+  }
   /**
    * Stops a ticket on behalf of a human, ending any active assignments.
    * @throws UserError when the ticket is unknown.

@@ -130,7 +130,7 @@ export class Runtime extends Service implements SourceHost {
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
-        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link, stalled: id => this.executor.stalled(id) }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
@@ -223,8 +223,10 @@ export class Runtime extends Service implements SourceHost {
   private beat(): void {
     if (this.closing() || this.paused()) return
     this.summarize()
+    const open = this.store.tickets.open()
+    for (const ticket of open) if (this.executor.stalled(ticket.id)) this.engine.stallNudge(ticket.id)
     // Nothing open means the loop has gone quiet: that is the gap the heartbeat exists to fill.
-    if (this.store.tickets.open().length > 0) return
+    if (open.length > 0) return
     const slot = new Date().toISOString().slice(0, 16)
     this.sessions.relay(`heartbeat:${slot}`, HEARTBEAT_TEXT)
   }

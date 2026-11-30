@@ -2,7 +2,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
-import { UserError } from '../src/core/index.ts'
+import { runningAssignment, UserError } from '../src/core/index.ts'
+import { workerSessionId } from '../src/executor/dsh.ts'
 import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
@@ -31,6 +32,15 @@ it('reads the lists, a ticket, a decision, the settings, the prompts and the mod
   expect(await read(decisions.items.at(-1)!.read)).toMatchObject({ kind: 'accept', ticket_id: ticket.id, mandate: { strength: 'explicit' } })
   expect(await read(`ticket/${ticket.id}`)).toMatchObject({ ticket_id: ticket.id, state: 'working', directory: ticket.execution!.directory,
     trigger_id: trigger.id, assignments: { items: [expect.objectContaining({ state: 'running' })] }, assignment: `ticket/${ticket.id}/assignment` })
+  const since = new Date(Date.now() - 11 * 60_000).toISOString()
+  h.agents.get(workerSessionId(ticket.id))!.status = 'idle'
+  await h.runtime.store.atomic(() => { const stored = h.runtime.store.tickets.get(ticket.id)!;
+    runningAssignment(stored)!.idleAt = since; h.runtime.store.tickets.save(stored) })
+  expect(h.runtime.executor.stalled(ticket.id)).toEqual({ since, minutes: 11 })
+  const stalledCards = (await read('tickets')).items as { ticket_id: string }[]
+  expect(stalledCards.find(row => row.ticket_id === ticket.id))
+    .toMatchObject({ state: 'idle', stall: { since, minutes: 11 }, preview: 'running but 11 minutes without a report' })
+  expect(await read(`ticket/${ticket.id}`)).toMatchObject({ ticket_id: ticket.id, state: 'idle', stall: { since, minutes: 11 } })
   // The settings name each block's revision and hold the small blocks; a block reads whole by the name a save takes.
   const settings = await read('settings')
   expect(settings).toMatchObject({ eval: { value: { mode: 'auto' } }, policy: { revision: expect.any(Number), allowed: { feishu: 1, github: 1 }, read: 'settings/policy' },

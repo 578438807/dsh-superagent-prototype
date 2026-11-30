@@ -134,6 +134,13 @@ A launch that failed is not tried again on its own.
 A person's message, a later Report that is neither `blocked` nor `failed`, or a retry ends the hold.
 
 It is worked out from the stored Reports and Inputs, so a restart keeps it.
+### A worker that runs but produces nothing
+
+A turn that ends normally is not necessarily output: the model can decline, answer without calling a tool, or simply stop. A Ticket whose Assignment is still `running` while its worker has been quiet for `stallMinutes` (default 10) with no Report is therefore **stalled**, a state the views show rather than a new Assignment state.
+
+Quiet is measured from the Assignment's last turn end, or from its start when no turn ended. A worker that is doing something is not stalled: a turn that runs, background work still being looked at, and jobs left with a person all count as busy, so a long tool call such as a backtest or a render is never flagged. A `ready`, `waiting`, `blocked` or `failed` Report, a question and a failed delivery are a handoff and are left alone until newer input reaches the worker; a `progress` Report is not, so a worker that reports and then falls silent is caught.
+
+On each heartbeat the Runtime asks every stalled Ticket's worker for its status, once per Assignment. The Ticket's views then list it as `idle` with the quiet spelled out — `running but N minutes without a report` — and the overview carries a `stalled` list and a `worker-stalled` problem with the Ticket and the minutes. `orchestrator_read` on `tickets` and `ticket/<id>` returns the same idle state, stall and preview. Nothing ends the Assignment, fails the Ticket, or retries the model: the status request is the only action, and a worker that answers it is no longer quiet.
 ### Retry
 
 Available while an open Ticket is in `person / delivery`, `person / blocked` or `person / failed`: a new Assignment, which starts its worker again and takes the Inputs that wait, is the remedy for each.

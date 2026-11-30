@@ -380,3 +380,31 @@ export function waitsForPerson(ticket: Ticket): boolean {
   if (report?.state !== 'blocked' && report?.state !== 'failed') return false
   return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context && input.at > report.at)
 }
+
+/** A running worker that has been quiet past the deadline: `since` is its last recorded activity, `minutes` how long. */
+export interface WorkerStall { since: string; minutes: number }
+/**
+ * Whether a live ticket's running Assignment is stalled: quiet for `stallMinutes` with no handoff to a person. `busy`
+ * (a turn that runs, background work still looked at, jobs left with a person) exempts real work, so a long tool call
+ * is never a stall; `idleAt` is written once a turn settles, so a worker that ends a turn without reporting is caught.
+ * A `ready`/`waiting`/blocked/failed Report, a question and a failed delivery are a handoff, exempt until newer input
+ * reaches the worker; a `progress` Report is not, so a worker that reports and then goes silent is caught.
+ */
+export function workerStall(ticket: Ticket, busy: boolean, stallMinutes: number, at = new Date()): WorkerStall | undefined {
+  const assignment = liveTicket(ticket) ? runningAssignment(ticket) : undefined
+  if (!assignment || busy) return
+  const last = assignment.idleAt ?? assignment.startedAt ?? assignment.createdAt
+  if (!last) return
+  const report = assignment.report
+  const delivered = assignment.deliveredAt ? Date.parse(assignment.deliveredAt) : undefined
+  // Instants, not text: an offset form and a `Z` form of the same time must not reorder the comparison.
+  const answered = (at: string) => delivered !== undefined && delivered >= Date.parse(at)
+  // Only a question carried by this Assignment's Report is a live handoff; attention left by an older Assignment is stale.
+  if (ticket.delivery || (ticket.attention && report && !answered(report.at))) return
+  if (report && report.state !== 'progress' && !answered(report.at)) return
+  let since = last
+  if (report?.state === 'progress' && Date.parse(report.at) > Date.parse(since)) since = report.at
+  if (delivered !== undefined && delivered > Date.parse(since)) since = assignment.deliveredAt!
+  const minutes = Math.floor((at.getTime() - Date.parse(since)) / 60_000)
+  return minutes >= stallMinutes ? { since, minutes } : undefined
+}
