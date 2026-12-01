@@ -81,6 +81,8 @@ const PLUGIN_PREFIXES: readonly string[] = ['mcp__', 'mnemon_']
  * create or manage a document. Searching them reads, so it stays.
  */
 const PLUGIN_EXCLUDES: readonly string[] = ['mnemon_document_create', 'mnemon_document_manage']
+/** The router reads recalled evidence but never runs implementation tools or changes project memory. */
+const ROUTER_MEMORY_TOOLS: readonly string[] = ['mnemon_recall', 'mnemon_related', 'mnemon_view_route', 'mnemon_document_search']
 /**
  * What replaces the AgentTeams captain protocol in an Executor Session's prompt. The profile's text is the captain's: it drives
  * a Web team through agent_teams_* tools that a worker Session does not have, and it names 14 of them. A worker leads its own
@@ -308,8 +310,8 @@ export class Sessions {
       // without them billion-context sees no compress surface and suppresses every nudge, so the session grows past the
       // window and never folds. Tools registered below are added after this restrict, so only the plugin-provided names that
       // exist need listing here.
-      binding.disposers.push(this.restrictTools(agent, () => ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', ...CONTEXT_TOOLS]
-        .filter(name => agent.ctx.tools.get(name))),
+      binding.disposers.push(this.restrictTools(agent, () => ['bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', ...CONTEXT_TOOLS]
+        .filter(name => agent.ctx.tools.get(name)), true),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
@@ -336,11 +338,11 @@ export class Sessions {
    * stays readable while it is restricted; each name is checked once more so a tool that went away between reading and
    * restricting is dropped rather than making `restrict` throw.
    */
-  private pluginTools(agent: Agent): string[] {
+  private pluginTools(agent: Agent, router = false): string[] {
     try {
       return agent.ctx.tools.schemas().map(schema => schema.name)
         .filter(name => PLUGIN_PREFIXES.some(prefix => name.startsWith(prefix)) && !PLUGIN_EXCLUDES.includes(name)
-          && agent.ctx.tools.get(name))
+          && (!router || ROUTER_MEMORY_TOOLS.includes(name)) && agent.ctx.tools.get(name))
     } catch { return [] }
   }
   /**
@@ -349,11 +351,11 @@ export class Sessions {
    * The names are recorded before restricting, so the change that restriction itself announces re-enters and stops at once
    * instead of looping.
    */
-  private restrictTools(agent: Agent, allow: () => string[]): () => void {
+  private restrictTools(agent: Agent, allow: () => string[], router = false): () => void {
     // Undefined, not empty: the first apply must register even an empty `allow`, which restricts every tool away.
     let names: string[] | undefined, dispose = () => {}
     const apply = () => {
-      const before = names, next = [...allow(), ...this.pluginTools(agent)]
+      const before = names, next = [...allow(), ...this.pluginTools(agent, router)]
       if (before !== undefined && next.length === before.length && next.every((name, at) => name === before[at])) return
       // Recorded before restricting: registering a restriction announces the change that calls this again.
       names = next

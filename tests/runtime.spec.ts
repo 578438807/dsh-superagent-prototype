@@ -130,7 +130,9 @@ const worktreeName = 'fix-regression'
 /** The MCP tools the fixture's profile gives every Session, which a Session must keep: as mcp-client names codegraph's one tool. */
 const MCP_TOOLS = ['mcp__codegraph__codegraph_explore']
 /** The memory plugin's tools, as dsh-mnemon registers them globally: a second class of plugin tool, under a prefix of its own. */
-const MNEMON_TOOLS = ['mnemon_recall', 'mnemon_remember', 'mnemon_status', 'mnemon_memory_bodies', 'mnemon_view_route', 'mnemon_document_search']
+const MNEMON_TOOLS = ['mnemon_recall', 'mnemon_related', 'mnemon_remember', 'mnemon_status', 'mnemon_memory_bodies', 'mnemon_view_route', 'mnemon_document_search']
+/** The orchestrator reads history and follows recall evidence; the worker also records, traverses graphs and inspects health. */
+const ROUTER_MNEMON_TOOLS = ['mnemon_recall', 'mnemon_related', 'mnemon_view_route', 'mnemon_document_search']
 /**
  * What a context plugin such as billion-context registers globally: without them on the wire it sees no compress surface.
  */
@@ -1609,8 +1611,8 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   expect(guards.get(sessionId)!()).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
-  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
-    ...MCP_TOOLS, ...MNEMON_TOOLS] }])
+  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
+    ...ROUTER_MNEMON_TOOLS] }])
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
   // the worker slots, reach other Sessions or edit documents, whenever they were registered.
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill',
@@ -1638,8 +1640,8 @@ it('gives an Executor Session the context-management tools a context plugin regi
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search',
     'skill', ...CONTEXT_TOOL_NAMES, ...MCP_TOOLS, ...MNEMON_TOOLS] }])
   // The main Session keeps the same six, after the tools it already had: its set is the one the change left untouched.
-  expect(restricts.get(runtime.masterId)!.at(-1)).toEqual({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
-    'compress', 'decompress', 'search_context', 'acp_status', 'acp_cache', 'acp_read_original_image', ...MCP_TOOLS, ...MNEMON_TOOLS] })
+  expect(restricts.get(runtime.masterId)!.at(-1)).toEqual({ allow: ['bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
+    'compress', 'decompress', 'search_context', 'acp_status', 'acp_cache', 'acp_read_original_image', ...ROUTER_MNEMON_TOOLS] })
 })
 
 it('skips a context-management tool the profile does not register, without failing the restriction', async () => {
@@ -1652,32 +1654,29 @@ it('skips a context-management tool the profile does not register, without faili
   expect(main.filter(name => CONTEXT_TOOL_NAMES.includes(name))).toEqual([])
 })
 
-it('adds an MCP server\'s tools to a Session that was already restricted when the server registers them', async () => {
+it('adds a new MCP tool to the worker only, leaving the router without implementation schemas', async () => {
   const { sessionId } = await acceptedTicket()
   // A server started after the Session was decorated registers its tools globally, under names no allowlist names in advance.
   inheritedTools.push('mcp__filesystem__read_file')
   await (runtime as unknown as { ctx: Context }).ctx.parallel('tools/change')
   expect(restricts.get(sessionId)!.at(-1)).toEqual({ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill',
     ...MCP_TOOLS, ...MNEMON_TOOLS, 'mcp__filesystem__read_file'] })
-  expect(restricts.get(runtime.masterId)!.at(-1)).toEqual({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
-    ...MCP_TOOLS, ...MNEMON_TOOLS, 'mcp__filesystem__read_file'] })
+  expect(restricts.get(runtime.masterId)!.at(-1)).toEqual({ allow: ['bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
+    ...ROUTER_MNEMON_TOOLS] })
   // The change its own restriction announces must not register another one.
   await (runtime as unknown as { ctx: Context }).ctx.parallel('tools/change')
   expect(restricts.get(sessionId)).toHaveLength(2)
 })
 
-it('gives both Sessions the memory tools a plugin registers after they existed, which no allowlist names', async () => {
-  // The ticket's own case: the profile's memory plugin registered its tools globally, and neither allowlist named one, so
-  // both Sessions saw none of them and no worker ever recorded or recalled anything.
+it('adds a new memory tool only to the role that needs its read or write capability', async () => {
   const { sessionId } = await acceptedTicket()
-  inheritedTools.push('mnemon_memory_bodies', 'mnemon_view_route')
+  inheritedTools.push('mnemon_subagent_result', 'mnemon_view_action')
   await (runtime as unknown as { ctx: Context }).ctx.parallel('tools/change')
-  for (const id of [runtime.masterId, sessionId]) {
-    const allow = (restricts.get(id)!.at(-1) as { allow: string[] }).allow
-    expect(allow, `${id} allow`).toEqual(expect.arrayContaining(['mnemon_memory_bodies', 'mnemon_view_route']))
-    // The class is allowed whole, so a tool the plugin adds next time needs no edit to this repository.
-    expect(allow.filter(name => name.startsWith('mnemon_'))).toHaveLength(MNEMON_TOOLS.length + 2)
-  }
+  const worker = (restricts.get(sessionId)!.at(-1) as { allow: string[] }).allow
+  expect(worker).toEqual(expect.arrayContaining(['mnemon_subagent_result', 'mnemon_view_action']))
+  expect(worker.filter(name => name.startsWith('mnemon_'))).toHaveLength(MNEMON_TOOLS.length + 2)
+  expect((restricts.get(runtime.masterId)!.at(-1) as { allow: string[] }).allow).toEqual([
+    'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', ...ROUTER_MNEMON_TOOLS])
 })
 
 it('drops a plugin tool the registry still lists but no longer provides, rather than failing the restriction', async () => {
@@ -1690,8 +1689,8 @@ it('drops a plugin tool the registry still lists but no longer provides, rather 
   for (const id of [runtime.masterId, sessionId]) {
     const allow = (restricts.get(id)!.at(-1) as { allow: string[] }).allow
     expect(allow, `${id} allow`).not.toContain('mnemon_recall')
-    expect(allow, `${id} allow`).toEqual(expect.arrayContaining(['mnemon_remember', 'mnemon_status']))
   }
+  expect((restricts.get(sessionId)!.at(-1) as { allow: string[] }).allow).toEqual(expect.arrayContaining(['mnemon_remember', 'mnemon_status']))
 })
 
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
