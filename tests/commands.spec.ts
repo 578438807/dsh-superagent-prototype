@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
-import { CliError, Commands, commandError, shimArgs } from '../src/infra/commands.ts'
+import { CliError, Commands, commandError, shimArgs, shimArgsFor } from '../src/infra/commands.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { githubKind } from '../src/sources/github.ts'
@@ -30,6 +30,18 @@ describe('account-isolated operations', () => {
       .toEqual(['api', `repos/${REPOSITORY}/commits/main`, '--jq', '.sha'])
     expect(shimArgs(['api', url], 'linux')).toEqual(['api', url])
     expect(shimArgs(['api', url], 'darwin')).toEqual(['api', url])
+  })
+  it('escape arguments for a Windows batch shim, but pass the same query unchanged to gh.exe', () => {
+    // GitHub percent-encodes this `since` cursor; `%%3A` is rejected as HTTP 400, so a direct executable must see the original argv.
+    const notifications = `repos/${REPOSITORY}/notifications?all=true&per_page=50&since=2026-11-28T09%3A01%3A57.189Z`
+    expect(shimArgsFor('C:/Program Files/GitHub CLI/gh.exe', ['api', notifications, '--include'], 'win32'))
+      .toEqual(['api', notifications, '--include'])
+    expect(shimArgsFor('gh', ['api', notifications], 'win32')).toEqual(['api', notifications])
+    expect(shimArgsFor('agent-gh.cmd', ['api', notifications], 'win32'))
+      .toEqual(['api', notifications.replace(/&/g, '^^^&').replace(/%/g, '%%')])
+    expect(shimArgsFor('agent-gh.bat', ['api', notifications, '-f', 'body=100% ^ok'], 'win32'))
+      .toEqual(['api', notifications.replace(/&/g, '^^^&').replace(/%/g, '%%'), '-f', 'body=100%% ^^ok'])
+    expect(shimArgsFor('gh', ['api', notifications], 'linux')).toEqual(['api', notifications])
   })
   it('runs every command with its environment over the process environment, where undefined removes a variable', async () => {
     process.env.GH_TOKEN = 'personal'
