@@ -169,11 +169,11 @@ async function route(item: Record<string, unknown>): Promise<Record<string, unkn
   if (results[0]!.refused) throw new Error(String(results[0]!.refused))
   return results[0]!
 }
-async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归')) {
+async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归'), declaredTools?: string[]) {
   await receive(trigger)
   expect(relays(runtime.masterId).some(item => item.trigger_id === trigger.id)).toBe(true)
   const result = await route({ kind: 'accept', trigger_id: trigger.id, title: '修复回归',
-    worktree_name: worktreeName, acknowledgement: '收到，修复回归。' })
+    worktree_name: worktreeName, acknowledgement: '收到，修复回归。', ...(declaredTools ? { tools: declaredTools } : {}) })
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
   return { trigger, ticket, sessionId: `worker-${ticket.id}` }
 }
@@ -1672,6 +1672,19 @@ it('skips a context-management tool the profile does not register, without faili
   const main = (restricts.get(runtime.masterId)![0] as { allow: string[] }).allow
   expect(worker.filter(name => CONTEXT_TOOL_NAMES.includes(name))).toEqual([])
   expect(main.filter(name => CONTEXT_TOOL_NAMES.includes(name))).toEqual([])
+})
+
+it('allows declared BrowserSkill tools after its skill lazily registers them, without claiming they are callable first', async () => {
+  const { sessionId } = await acceptedTicket(feishu('1', '@bot 验收浏览器技能'), ['browser-skill'])
+  const tools = ['bsk_assist', 'bsk_inspect', 'bsk_interact', 'bsk_page', 'bsk_session', 'bsk_tabs']
+  expect((restricts.get(sessionId)!.at(-1) as { allow: string[] }).allow.filter(name => name.startsWith('bsk_'))).toEqual([])
+  const prompt = sections.get(sessionId)!.text({})
+  expect(prompt).toContain('call skill({ name: "browser-skill" }) before using bsk_* tools')
+  expect(prompt).not.toContain('and you run with')
+  // This is what BrowserSkill's tools/post-execute hook does after skill({name:'browser-skill'}).
+  inheritedTools.push(...tools)
+  await (runtime as unknown as { ctx: Context }).ctx.parallel('tools/change')
+  expect((restricts.get(sessionId)!.at(-1) as { allow: string[] }).allow).toEqual(expect.arrayContaining(tools))
 })
 
 it('adds a new MCP tool to the worker only, leaving the router without implementation schemas', async () => {

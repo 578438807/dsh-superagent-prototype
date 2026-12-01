@@ -286,10 +286,11 @@ export class Sessions {
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
       const ruleId = current?.mandate.basis.rules?.[0]
       const rule = ruleId ? host.store.settings().policy.rules.find(item => item.id === ruleId) : undefined
-      // What the ticket declared beyond the baseline is said here, so the worker uses the tools it was granted for the work
-      // that needed them, instead of asking for what it already has; a tool it still lacks is a request it reports.
+      // Declarations are not proof of registration: BrowserSkill registers its suite only after its skill is invoked, and
+      // workOnly picks those tools up on the resulting tools/change. Never tell the worker an unseen tool is already callable.
       const granted = master || !current ? [] : declaredTools(current.tools)
-      const declared = granted.length ? `\n\nThis ticket declares ${current!.tools!.join(', ')} and you run with ${granted.join(', ')}. Use them for the work that needed them and report what they did; a tool you still lack is a request in your report, not something you grant yourself.` : ''
+      const lazy = current?.tools?.includes('browser-skill') ? ' BrowserSkill lazy-registers its tools: call skill({ name: "browser-skill" }) before using bsk_* tools.' : ''
+      const declared = granted.length ? `\n\nThis ticket declares ${current!.tools!.join(', ')}: ${granted.join(', ')}. Use them for the work that needed them and report what they did.${lazy} A tool still unavailable after its required skill loads is a request in your report, not something you grant yourself.` : ''
       return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate, rule) : ''}${declared}`
     }, ...(master ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
