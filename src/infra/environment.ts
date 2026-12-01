@@ -36,7 +36,8 @@ const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => 
 export const credentialHelper = (cli: string): string => `!${shellQuote(cli)} auth git-credential`
 
 export function sameDirectory(a: string, b: string): boolean {
-  const real = (path: string): string => { try { return realpathSync(path) } catch { return resolve(path) } }
+  // realpathSync.native resolves junctions and symlinks anywhere in the path on Windows; the JS version leaves an intermediate junction unresolved.
+  const real = (path: string): string => { try { return realpathSync.native(path) } catch { return resolve(path) } }
   return real(a) === real(b)
 }
 export function withoutDirectory(path: string, dir: string): string {

@@ -1,4 +1,5 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -249,6 +250,18 @@ it('lists in the same order in SQLite and in memory, and undoes a failed nested 
 it('creates the state directory for its owner alone, and the database readable by its owner alone', () => {
   const path = join(directory, 'state', 'orchestrator.sqlite')
   new Store(path).close()
+  if (process.platform === 'win32') {
+    const owner = execFileSync('whoami', { encoding: 'utf8', windowsHide: true }).trim()
+    for (const target of [dirname(path), path]) {
+      const entries = execFileSync('icacls', [target], { encoding: 'utf8', windowsHide: true }).split(/\r?\n/)
+        .map(line => line.trim()).filter(line => line.includes(':(') && !line.includes('Mandatory Label\\'))
+      expect(entries).toHaveLength(1)
+      expect(entries[0]).toContain(owner)
+      expect(entries[0]).toContain('(F)')
+      expect(entries[0]).not.toContain('(I)')
+    }
+    return
+  }
   expect([statSync(dirname(path)).mode & 0o777, statSync(path).mode & 0o777]).toEqual([0o700, 0o600])
 })
 

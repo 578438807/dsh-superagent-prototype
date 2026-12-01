@@ -7,7 +7,10 @@ and 3 when it runs and waits for setup. A restart fixes neither 2 nor 3: they ne
 """
 
 import argparse
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    import msvcrt
 import json
 import os
 from pathlib import Path
@@ -34,6 +37,16 @@ def control(profile):
     return directory
 
 
+def command(program, *args):
+    """Resolve a host command, invoking Windows batch shims through cmd.exe."""
+    resolved = shutil.which(program)
+    if os.name == 'nt' and resolved and resolved.lower().endswith(('.py', '.pyw')):
+        return [sys.executable, resolved, *args]
+    if os.name == 'nt' and resolved and resolved.lower().endswith(('.cmd', '.bat')):
+        return [os.environ.get('COMSPEC', 'cmd.exe'), '/d', '/c', resolved, *args]
+    return [resolved or program, *args]
+
+
 def stopped(profile):
     """Return whether `profile` was intentionally stopped."""
     return (control(profile) / 'manually-stopped').exists()
@@ -56,7 +69,7 @@ def serves(args, profile):
 
 def ps(*options, check=False):
     """Yield `(pid, comm, args)` tuples from `ps`; arguments are split on whitespace, so paths with spaces become several words and only `--profile` and subcommands are inspected."""
-    result = subprocess.run(['ps', '-ww', *options, '-o', 'pid=,ucomm=,args='], check=check, capture_output=True, text=True)
+    result = subprocess.run(command('ps', '-ww', *options, '-o', 'pid=,ucomm=,args='), check=check, capture_output=True, text=True)
     for line in result.stdout.splitlines():
         parts = line.split(None, 2)
         if len(parts) == 3 and parts[0].isdigit():
@@ -138,7 +151,7 @@ def stop(args, intentional=True):
     if intentional:
         (control(args.profile) / 'manually-stopped').write_text(time.strftime('%Y-%m-%dT%H:%M:%S%z') + '\n')
     for pid in pids:
-        os.kill(pid, signal.SIGINT)
+        os.kill(pid, signal.SIGTERM if os.name == 'nt' else signal.SIGINT)
     deadline = time.monotonic() + args.stop_timeout
     while any(running(pid, args.profile) for pid in pids):
         if time.monotonic() >= deadline:
@@ -165,7 +178,7 @@ def start(args):
         dsh = shutil.which('dsh')
         if not dsh or not shutil.which('tmux'):
             raise RuntimeError('Both dsh and tmux must be on PATH.')
-        exists = subprocess.run(['tmux', 'has-session', '-t', '=' + session],
+        exists = subprocess.run(command('tmux', 'has-session', '-t', '=' + session),
                                 capture_output=True).returncode == 0
         if state(args.url) is not None:
             raise RuntimeError('An existing orchestrator answers at this URL; refusing duplicate startup.')
@@ -174,17 +187,17 @@ def start(args):
         log.touch()
         prune_logs(args.profile)
         # `exec` replaces the shell so the pane PID printed by tmux is the DSH service process itself.
-        command = ('umask 077; exec ' + shlex.join([dsh, '--profile', args.profile, '--no-open'])
-                   + ' >> ' + shlex.quote(str(log)) + ' 2>&1')
+        shell = ('umask 077; exec ' + shlex.join([dsh, '--profile', args.profile, '--no-open'])
+                 + ' >> ' + shlex.quote(str(log)) + ' 2>&1')
         # Reuse an existing tmux session without disturbing other windows.
         target = ['new-window', '-t', '=' + session + ':'] if exists else ['new-session', '-s', session]
-        pane = subprocess.run(['tmux', *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server', '-c', str(ROOT), command],
+        pane = subprocess.run(command('tmux', *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server', '-c', str(ROOT), shell),
                               check=True, capture_output=True, text=True).stdout.strip()
         if pane.isdigit():
-            (control(args.profile) / 'service.pid').write_text(pane + '\n')
+            (control(args.profile) / 'service.pid').write_text(pane + '\n', newline='\n')
         print('Log: ' + str(log), flush=True)
     else:
-        (control(args.profile) / 'service.pid').write_text(f'{pids[0]}\n')
+        (control(args.profile) / 'service.pid').write_text(f'{pids[0]}\n', newline='\n')
         print(f'dsh-superagent already running (PID {pids[0]}); no duplicate started.', flush=True)
     (control(args.profile) / 'manually-stopped').unlink(missing_ok=True)
     deadline = time.monotonic() + args.timeout
@@ -226,8 +239,16 @@ def main():
     os.umask(0o077)
     with (control(args.profile) / 'operation.lock').open('a') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if os.name == 'nt':
+                lock.seek(0, os.SEEK_END)
+                if lock.tell() == 0:
+                    lock.write('\0')
+                    lock.flush()
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
             raise RuntimeError('Another dsh-superagent control operation is in progress.') from None
         if args.respect_stop and args.action in ('start', 'restart') and stopped(args.profile):
             print('Intentional stop is active; automatic recovery skipped.')

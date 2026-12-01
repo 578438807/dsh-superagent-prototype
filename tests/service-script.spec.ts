@@ -1,23 +1,33 @@
 /** Tests for scripts/dsh-superagent using a temporary checkout path with spaces and stubbed ps, tmux, and dsh binaries. */
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync }
   from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 
 let root: string
 let server: Server | undefined
 let sleepers: ChildProcess[] = []
+let lockHolder: ChildProcess | undefined
+const python = process.platform === 'win32'
+  ? execFileSync('py', ['-3', '-c', 'import sys; print(sys.executable)'], { encoding: 'utf8', windowsHide: true }).trim()
+  : 'python3'
+const pythonArgs: string[] = []
 const control = (profile: string) => join(root, '.artifacts', 'control', 'profiles', profile)
-const program = (name: string, body: string) => writeFileSync(join(root, 'bin', name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+const program = (name: string, body: string): void => {
+  const file = join(root, 'bin', name)
+  const script = file + '.py'
+  writeFileSync(script, body)
+  if (process.platform !== 'win32') writeFileSync(file, `#!/bin/sh\nexec python3 "${script}" "$@"\n`, { mode: 0o755 })
+}
 /** Spawn a dummy process whose PID can be listed by the fake ps binary; ignoreInterrupt simulates a hung graceful stop. */
 function sleeper(ignoreInterrupt = false): number {
-  const [program, args] = ignoreInterrupt ? ['sh', ['-c', 'trap "" INT; exec sleep 60']] as const : ['sleep', ['60']] as const
-  const child = spawn(program, [...args], { stdio: 'ignore' })
+  const child = spawn(process.execPath, ['-e', `${ignoreInterrupt ? "process.on('SIGINT', () => {});" : ''}setInterval(() => {}, 1000)`], { stdio: 'ignore' })
   sleepers.push(child)
+  if (ignoreInterrupt) writeFileSync(join(root, `ignore-${child.pid!}`), '')
   return child.pid!
 }
 const service = (pid: number, profile = 'superagent') => `${pid} node node /opt/my tools/dsh --profile ${profile} --no-open`
@@ -29,29 +39,75 @@ beforeEach(() => {
   mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'bin'))
   copyFileSync(join(import.meta.dirname, '..', 'scripts', 'dsh-superagent'), join(root, 'scripts', 'dsh-superagent'))
   processes()
-  program('ps', `list='${root}/ps.txt'; [ -f '${root}/launched' ] && [ -f '${root}/ps-started.txt' ] && list='${root}/ps-started.txt'
-want=; while [ $# -gt 0 ]; do [ "$1" = -p ] && want=$2; shift; done
-while IFS= read -r line; do
-  case "$line" in after:*) dep=\${line#after:}; dep=\${dep%% *}; kill -0 "$dep" 2>/dev/null && continue; line=\${line#after:$dep };; esac
-  pid=\${line%% *}; kill -0 "$pid" 2>/dev/null || continue
-  if [ -z "$want" ] || [ "$pid" = "$want" ]; then printf '%s\\n' "$line"; fi
-done < "$list"`)
+  program('ps', `import os, sys
+root = ${JSON.stringify(root)}
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+source = root + '/ps.txt'
+if os.path.exists(root + '/launched') and os.path.exists(root + '/ps-started.txt'):
+    source = root + '/ps-started.txt'
+want = None
+args = sys.argv[1:]
+if '-p' in args:
+    want = args[args.index('-p') + 1]
+with open(source) as lines:
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith('after:'):
+            rest = line[6:]
+            dep, line = rest.split(' ', 1)
+            if alive(dep):
+                continue
+        pid = line.split(' ', 1)[0]
+        if not alive(pid) and not os.path.exists(root + '/ignore-' + pid):
+            continue
+        if want is None or pid == want:
+            print(line)
+`)
   // Log tmux invocations and simulate session creation by outputting the pane PID.
-  program('tmux', `for a in "$@"; do printf '%s\\n' "$a"; done >> '${root}/tmux.log'; echo --- >> '${root}/tmux.log'\n`
-    + `case "$1" in has-session) exit 1;; new-*) touch '${root}/launched'; cat '${root}/pane';; esac`)
-  program('dsh', 'exit 0')
+  program('tmux', `import os, sys
+root = ${JSON.stringify(root)}
+with open(root + '/tmux.log', 'a', newline=chr(10)) as log:
+    for arg in sys.argv[1:]:
+        log.write(arg + chr(10))
+    log.write('---' + chr(10))
+if sys.argv[1] == 'has-session':
+    sys.exit(1)
+if sys.argv[1].startswith('new-'):
+    open(root + '/launched', 'w').close()
+    with open(root + '/pane') as pane:
+        sys.stdout.write(pane.read())
+`)
+  program('dsh', 'raise SystemExit(0)')
 })
-afterEach(() => {
+afterEach(async () => {
   server?.close(); server = undefined
-  for (const child of sleepers) child.kill()
+  const holder = lockHolder
+  if (holder && holder.exitCode === null && holder.signalCode === null) {
+    const exited = new Promise(resolve => holder.once('exit', resolve))
+    writeFileSync(join(root, 'release-lock'), '')
+    await exited
+  }
+  lockHolder = undefined
+  await Promise.all(sleepers.map(child => {
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+    const exited = new Promise(resolve => child.once('exit', resolve))
+    child.kill()
+    return exited
+  }))
   sleepers = []
-  rmSync(root, { recursive: true, force: true })
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
 })
 function run(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise(resolve => execFile('python3', [join(root, 'scripts', 'dsh-superagent'), ...args],
-    { env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, DSH_SUPERAGENT_PROFILE: '', DSH_SUPERAGENT_URL: '' },
+  return new Promise(resolve => execFile(python, [...pythonArgs, join(root, 'scripts', 'dsh-superagent'), ...args],
+    { env: { ...process.env, PATH: `${join(root, 'bin')}${delimiter}${process.env.PATH}`, PATHEXT: `${process.env.PATHEXT ?? ''};.PY`, DSH_SUPERAGENT_PROFILE: '', DSH_SUPERAGENT_URL: '' },
       timeout: 20_000 },
-    (error, stdout, stderr) => resolve({ code: typeof error?.code === 'number' ? error.code : 0, stdout, stderr })))
+    (error, stdout, stderr) => resolve({ code: typeof error?.code === 'number' ? error.code : 0,
+      stdout: stdout.replace(/\r\n/g, '\n'), stderr: stderr.replace(/\r\n/g, '\n') })))
 }
 const READY = { health: { runtime: { state: 'ready', detail: '' } }, setup: { problem: null, feishuProblem: null } }
 /** Start a mock HTTP server that returns 503 until tmux launches the service (unless always is true). */
@@ -96,7 +152,8 @@ it('records the service PID at start, and still refuses a second instance the sc
   // The checkout's path, which has a space, is one argument, and the log path inside it is quoted for the shell.
   const checkout = realpathSync(root)
   expect(tmux).toEqual(expect.arrayContaining(['-P', '-F', '#{pane_pid}', '-c', checkout]))
-  const log = new RegExp(`>> '${checkout}/\\.artifacts/dsh-superagent-superagent-\\d{8}-\\d{6}-\\d+\\.log' 2>&1$`)
+  const prefix = join(checkout, '.artifacts', 'dsh-superagent-superagent-').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const log = new RegExp(`>> '${prefix}\\d{8}-\\d{6}-\\d+\\.log' 2>&1$`)
   expect(tmux.find(word => word.startsWith('umask 077; exec '))).toMatch(log)
   const second = sleeper()
   started(service(pid), `${second} node node /opt/dsh --profile superagent`)
@@ -182,12 +239,24 @@ it('restarts the service, and a restart whose graceful stop timed out does not k
 it('refuses a second control operation while one holds the profile\'s lock', async () => {
   mkdirSync(control('superagent'), { recursive: true })
   const held = join(root, 'held')
-  const holder = spawn('python3', ['-c', `import fcntl, pathlib, time
+  lockHolder = spawn(python, [...pythonArgs, '-c', `import os, pathlib, time
 lock = open(${JSON.stringify(join(control('superagent'), 'operation.lock'))}, 'a')
-fcntl.flock(lock, fcntl.LOCK_EX)
+if os.name == 'nt':
+    import msvcrt
+    lock.write(chr(0)); lock.flush(); lock.seek(0)
+    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+else:
+    import fcntl
+    fcntl.flock(lock, fcntl.LOCK_EX)
 pathlib.Path(${JSON.stringify(held)}).touch()
-time.sleep(30)`], { stdio: 'ignore' })
-  sleepers.push(holder)
+while not os.path.exists(${JSON.stringify(join(root, 'release-lock'))}):
+    time.sleep(0.05)
+if os.name == 'nt':
+    lock.seek(0); msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    fcntl.flock(lock, fcntl.LOCK_UN)
+lock.close()`], { stdio: 'ignore' })
+  sleepers.push(lockHolder)
   while (!existsSync(held)) await new Promise(resolve => setTimeout(resolve, 50))
   expect(await run('status')).toMatchObject({ code: 1,
     stderr: expect.stringContaining('Another dsh-superagent control operation is in progress') })
@@ -200,8 +269,19 @@ it('refuses to start a service while no process runs it but something answers at
     'utf8').split('---\n').filter(Boolean).map(call => call.split('\n')[0])).toEqual(['has-session'])
 }, 20_000)
 it('starts the service in a new window of the profile\'s tmux session when the session exists', async () => {
-  program('tmux', `for a in "$@"; do printf '%s\\n' "$a"; done >> '${root}/tmux.log'; echo --- >> '${root}/tmux.log'\n`
-    + `case "$1" in has-session) exit 0;; new-*) touch '${root}/launched'; cat '${root}/pane';; esac`)
+  program('tmux', `import os, sys
+root = ${JSON.stringify(root)}
+with open(root + '/tmux.log', 'a', newline=chr(10)) as log:
+    for arg in sys.argv[1:]:
+        log.write(arg + chr(10))
+    log.write('---' + chr(10))
+if sys.argv[1] == 'has-session':
+    sys.exit(0)
+if sys.argv[1].startswith('new-'):
+    open(root + '/launched', 'w').close()
+    with open(root + '/pane') as pane:
+        sys.stdout.write(pane.read())
+`)
   const url = await answering()
   const pid = sleeper()
   writeFileSync(join(root, 'pane'), `${pid}\n`)

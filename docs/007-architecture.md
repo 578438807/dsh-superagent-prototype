@@ -334,10 +334,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
+| `src/app/bili-endpoint.ts` | Resolves the bili endpoint from the environment and proxy configuration, with the packaged origin as fallback |
+| `src/app/context-lifespan.ts` | Derives the context window, warning line and remaining requests from proxy measurements, sharing its constants with the over-alert script |
+| `src/core/capabilities.ts` | Expands a ticket's declared capabilities to concrete tools and preserves bare tool names, without duplicates |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
-| `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
+| `src/app/assessment.ts` | The MasterAssessor and assessment schema; `orchestrator_eval_read resource=tools` exposes the live tool catalog only during an active evaluation, and an accept carries its tool declaration |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
 | `src/app/links.ts` | `sourceLink`, the page of a Trigger's message, and `candidateCard` |
@@ -418,6 +421,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/schedule.spec.ts` | Run windows: day and time membership, and `minutesUntilClosed` |
 | `tests/cron.spec.ts` | The Cron Source: fires, loop rounds inside a window, round gating and backoff, and the health it reports |
 | `tests/local-mode.spec.ts` | A local-only deployment: setup resolving without a GitHub repository, and the sources it can start |
+| `tests/local-model.spec.ts` | `routeOf`: the worker model a local task pins, and the lines that do not declare one |
 | `tests/acceptance.spec.ts` | Hard acceptance checks: `file:`, `json:` and `date:` expressions, their failures, and rules without checks |
 | `tests/acceptance-edge.spec.ts` | The `edge:` relation check: subsets and counts, the three selectors, empty and unreadable sides, and a case where both files exist yet the relation fails |
 | `tests/acceptance-report.spec.ts` | A `ready` report through the host's hard acceptance gate |
@@ -433,7 +437,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
-| `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
+| `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, when it lets go, and why the live tool catalog is available only inside that evaluation |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
@@ -447,6 +451,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
+| `tests/tools-declaration.spec.ts` | A task file's tool declaration: parsing and expansion, the declaration fixed on a Ticket and inherited by its workers, and a worker's recorded request, which grants nothing |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
@@ -461,6 +466,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
 | `tests/panel-overview.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx` | Each page of the panel, against a fake management API answered by route |
+| `tests/context-lifespan.spec.ts` | The panel's context view: constants shared with the over-alert script, effective windows, forecasts from measured slopes, and honest answers without numbers |
 | `tests/panel-settings.spec.tsx`, `panel-schedule.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the run windows, the prompts, the Deployment page, and the panel's search, glossary and route memory |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |

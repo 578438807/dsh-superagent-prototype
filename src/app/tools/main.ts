@@ -52,7 +52,7 @@ const RouteItemSchema = z.object({
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
-  tools: z.array(z.string().trim().min(1).max(60)).max(8).nullish().describe('accept: the tools or capabilities the ticket declares beyond the worker baseline, such as web-local for a real browser; omit to keep the baseline alone. A declaration names what the work needs, and never grants what the profile does not have.'),
+  tools: z.array(z.string().trim().min(1).max(60)).max(8).nullish().describe('accept: the tools or capabilities the ticket declares beyond the worker baseline; omit to keep the baseline alone. A declaration names what the work needs, and never grants what the profile does not have.'),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
@@ -211,7 +211,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_eval_read',
-      description: 'Read more of a candidate\'s context, always with its trigger_id: a message or stub whole by message_id, an image by image_id, the root, the parent, a thread page by cursor, or a file or directory by path.',
+      description: 'Read more of a candidate\'s context, always with its trigger_id: a message or stub whole by message_id, an image by image_id, the root, the parent, a thread page by cursor, a file or directory by path, or the professional tool catalog with resource=tools when assessing worker needs.',
       schema: EvalReadSchema,
       execute: async (read, signal) => host.assessor.read(agent, read, signal),
     }),

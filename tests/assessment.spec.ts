@@ -13,7 +13,7 @@ import { SourceRegistry } from '../src/sources/registry.ts'
 
 /** Assessor fixture backed by in-memory repositories and fake GitHub Issue and file reads. */
 function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.from({ length: 5 }, (_, i) => `comment ${i}`),
-  threadContext?: AssessorHost['threadContext']) {
+  threadContext?: AssessorHost['threadContext'], settings = SettingsSchema.parse({})) {
   const comments = bodies.map((body, i) => ({ id: i, html_url: `https://github.com/acme/widgets/issues/1#c${i}`,
     user: { login: 'bob' }, created_at: '2026-09-09T00:00:00Z', body }))
   const gate = { issue: undefined as Promise<void> | undefined }
@@ -37,7 +37,7 @@ function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.fr
   sources.register(githubKind)
   let engine!: Engine
   const host: AssessorHost = {
-    get engine() { return engine }, commands, deployment: testDeployment(), settings: () => SettingsSchema.parse({}),
+    get engine() { return engine }, commands, deployment: testDeployment(), settings: () => settings,
     threadContext: threadContext ?? (trigger => sources.threadContext(trigger)),
     effects: { enqueue: () => {}, handle: () => {} }, paused: () => false, deliver: async () => {}, candidateCard: async candidate => ({ eval_id: candidate.evalId }),
   }
@@ -49,7 +49,11 @@ function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.fr
   const outbox = { send: () => {}, status: () => undefined, withdraw: () => {} }
   engine = new Engine({ repo, policy: () => policy, scope, assessor, executor, outbox })
   const tools: Record<string, (args: unknown, signal: AbortSignal) => Promise<unknown>> = {}
-  tools.orchestrator_eval_read = (args, signal) => assessor.read({} as Agent, EvalReadSchema.parse(args), signal)
+  const agent = { ctx: { tools: { schemas: () => [
+    { name: 'read', description: 'Read a file' }, { name: 'browser', description: 'Drive the browser' },
+    { name: 'mcp__research__lookup', description: 'Look up research evidence' },
+  ] } } } as unknown as Agent
+  tools.orchestrator_eval_read = (args, signal) => assessor.read(agent, EvalReadSchema.parse(args), signal)
   tools.orchestrator_eval_decide = (args, signal) => {
     const { trigger_id, ...result } = args as { trigger_id: string }
     return assessor.decide(trigger_id, AssessmentSchema.parse(result), signal)
@@ -129,6 +133,27 @@ it('asks the assessment only for decisions its tool accepts, which no longer inc
     AssessmentSchema.safeParse({ decision, rule_assessments: [], direction, title: 't', scope: 's', reason: 'r', ...extra }).success
   expect([result('ignore'), result('unavailable'), result('reopen'), result('stop')]).toEqual([true, true, false, false])
   expect(result('ignore', { ticket_id: 't' })).toBe(false)
+})
+
+it('serves the professional tool catalog only during its assessment, and a declared choice follows the accepted ticket', async () => {
+  expect(mainAdmissionPolicy).not.toMatch(/browser-skill|web-local/)
+  const s = setup('inferred', undefined, undefined, SettingsSchema.parse({ eval: { mode: 'auto' } }))
+  await expect(s.tools.orchestrator_eval_read!({ trigger_id: 'issue-1', resource: 'tools' }, signal)).rejects.toThrow()
+  s.engine.receive(issue(1)); s.engine.evaluateDue()
+  const catalog = JSON.parse((await s.tools.orchestrator_eval_read!({ trigger_id: 'issue-1', resource: 'tools' },
+    signal) as { text: string }).text) as { capabilities: Record<string, string[]>; tools: { name: string; description: string }[] }
+  expect(catalog).toMatchObject({ capabilities: expect.objectContaining({ 'browser-skill': expect.any(Array) }) })
+  expect(catalog.tools.map(tool => tool.name)).toEqual(['read', 'browser', 'mcp__research__lookup'])
+  const direction = { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'The request asks for browser work.' }
+  const enabled = SettingsSchema.parse({}).policy.rules.filter(rule => rule.enabled)
+  await s.tools.orchestrator_eval_decide!({ trigger_id: 'issue-1', decision: 'accept', rule_assessments:
+    enabled.map((rule, index) => ({ rule_id: rule.id, matched: index === 0, reason: index === 0 ? 'A concrete request.' : 'Does not match.' })), direction, title: 'use tools',
+    worktree_name: 'use-tools', scope: 's', reason: 'r', intent_evidence: 'The request asks for browser work.',
+    tools: ['browser-skill'] }, signal)
+  // The accepted ticket carries the declaration; its worker receives only what the profile actually has.
+  expect(s.repo.tickets.list()).toEqual([expect.objectContaining({ tools: ['browser-skill'] })])
+  // The catalog belongs to the evaluation, not the main Session's standing list.
+  await expect(s.tools.orchestrator_eval_read!({ trigger_id: 'issue-1', resource: 'tools' }, signal)).rejects.toThrow('No assessment is in progress')
 })
 
 it('loads a window without the assessment instructions: the trigger once, cut messages with their length, and stubs for the rest',

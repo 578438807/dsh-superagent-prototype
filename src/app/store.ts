@@ -1,5 +1,6 @@
 /** SQLite persistence for domain aggregates, key-value state, settings history, and the channel outbox. */
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type ThreadFact,
@@ -51,6 +52,12 @@ const SETS: Record<string, Record<string, string>> = {
     AND value ->> '$.ticketId' IS NOT NULL THEN (value ->> '$.ticketId') || ' ' || (value ->> '$.channel.thread') END)` },
 }
 export { SCHEMA_VERSION }
+// Windows chmod only toggles the read-only bit; remove inherited ACEs so the state is genuinely owner-only.
+const ownerOnly = (path: string, mode: number, access: string): void => {
+  if (process.platform !== 'win32') { chmodSync(path, mode); return }
+  const owner = execFileSync('whoami', { encoding: 'utf8', windowsHide: true }).trim()
+  execFileSync('icacls', [path, '/inheritance:r', '/grant:r', `${owner}:${access}`], { stdio: 'ignore', windowsHide: true })
+}
 const RULE_RUN_COLUMNS = 'rule_id, day, ticket_id, minutes, retries, hard_passed, soft_passed, over_budget, no_new_work'
 const ruleRunRow = (row: Record<string, unknown>): RuleRun => ({
   ruleId: String(row.rule_id), day: String(row.day), ticketId: String(row.ticket_id), minutes: Number(row.minutes), retries: Number(row.retries),
@@ -71,10 +78,11 @@ export class Store implements Repositories {
    */
   constructor(path: string, private readonly report: (error: unknown) => void = () => {}) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    ownerOnly(dirname(path), 0o700, '(OI)(CI)F')
     this.db = new DatabaseSync(path)
     this.read = storeReads(this.db)
     try {
-      chmodSync(path, 0o600)
+      ownerOnly(path, 0o600, 'F')
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
       const version = this.get(KV.store.schema)
       if (version !== undefined && version > SCHEMA_VERSION) throw new Error(`Unsupported orchestrator database version ${version}`)
