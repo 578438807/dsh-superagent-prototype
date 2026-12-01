@@ -20,6 +20,13 @@ export const automatic = (input: TicketInput | undefined): boolean => input?.kin
 const readBefore = (input: Extract<TicketInput, { kind: 'trigger' }>, until: string): boolean => input.readAt === undefined
   ? (input.deliveredAt && input.deliveredAt > input.at ? input.deliveredAt : input.at) <= until : !!input.readAt && input.readAt < until
 const STATUS_REQUEST = 'Report the current ticket status with orchestrator_report. This is a status-only request: do not resume implementation or perform external actions.'
+/** How long the host waits between its own continuations of one ticket, so a goal it cannot close does not spin. */
+const CONTINUE_AFTER_MS = 15 * 60_000
+// ponytail: a flat cap per ticket; widen to a per-item budget once a real goal needs more than a handful of rounds.
+const CONTINUE_LIMIT = 4
+/** The instruction a host-driven continuation carries: the items the ticket's own done list still lacks. */
+const continuationText = (items: readonly string[]): string =>
+  `The host continued this ticket because its done list is not covered yet. Finish or waive these, with evidence per item in your next report's completion:${items.map(item => `\n- ${item}`).join('')}\n\nThis is the ticket's own goal, not a status request: keep the report progress while any of them is unfinished.`
 
 /**
  * Manages each ticket's lifecycle: creates the ticket for an accept decision with its Mandate, Subscriptions, and first
@@ -187,6 +194,47 @@ export class Tickets extends EnginePart {
     const id = `stall:${running.id}`
     if (ticket.inputs.some(input => input.id === id)) return false
     this.addInput(ticket, { id, kind: 'text', text: STATUS_REQUEST, at: this.now() })
+    return true
+  }
+  /**
+   * Keeps an open ticket's own goal moving: while its frozen done list still has uncovered items and no person is the one it
+   * waits on, the host starts the next Assignment with those items as its instruction, instead of leaving the ticket idle
+   * until someone prods the worker. Bounded by `CONTINUE_AFTER_MS` and `CONTINUE_LIMIT`, and reset once the list shrinks.
+   * @returns whether a continuation was started.
+   */
+  continueGoal(ticketId: string, items: readonly string[]): boolean {
+    const ticket = this.repo.tickets.get(ticketId)
+    if (!ticket || !liveTicket(ticket) || items.length === 0) return false
+    // The person the worker waits on, or the one the host is asking a question of, decides the next step; the host does not talk over them.
+    if (waitsForPerson(ticket) || ticket.attention) return false
+    const at = this.now()
+    const last = ticket.continued
+    // A shorter done list means the last continuation made progress, so its count starts over rather than capping a goal that moves.
+    const stuck = last !== undefined && last.remaining <= items.length
+    const count = stuck ? last.count : 0
+    if (stuck && Date.parse(at) - Date.parse(last.at) < CONTINUE_AFTER_MS) return false
+    if (count >= CONTINUE_LIMIT) return false
+    const input: TicketInput = { id: key('input', ticket.id, 'continue', at), kind: 'text', text: continuationText(items), at }
+    if (ticket.inputs.some(existing => existing.id === input.id)) return false
+    ticket.inputs.push(input)
+    ticket.undelivered.push(input.id)
+    const running = runningAssignment(ticket)
+    if (running) {
+      ticket.continued = { at, count: count + 1, remaining: items.length }
+      this.repo.tickets.save(ticket)
+      this.options.executor.deliver(ticket, running)
+    } else {
+      const latest = latestAssignment(ticket)
+      if (latest && latest.state !== 'ended') {
+        this.endAssignment(ticket, latest, 'continued')
+        this.options.executor.stop(ticket, latest, 'continued')
+      }
+      const assignment = this.newAssignment(ticket)
+      ticket.continued = { at, count: count + 1, remaining: items.length }
+      this.repo.tickets.save(ticket)
+      this.options.executor.start(ticket, assignment)
+    }
+    this.emit('ticket.continued', { ticketId: ticket.id, items: [...items], count: count + 1 })
     return true
   }
   /**

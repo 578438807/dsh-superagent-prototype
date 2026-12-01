@@ -330,6 +330,11 @@ export interface Ticket {
    * own `waiting` note about an idle turn leaves it standing.
    */
   verifiedAt?: string
+  /**
+   * The host's own continuations of this ticket: when the last one started, how many ran in a row without the done list
+   * shrinking, and how many items were left then. A worker that stops early is started again rather than prodded by a person.
+   */
+  continued?: { at: string; count: number; remaining: number }
   /** The Channels of the messages it was accepted from, which its replies go to. */
   channels: ChannelRef[]
   /** When, by whom, and how the ticket ended, with a person's or the host's reason beyond the outcome; an open ticket has none. */

@@ -127,6 +127,12 @@ export class Engine {
   requestStatus(ticketId: string): boolean { return this.repo.atomic(() => this.tickets.requestStatus(ticketId)) }
   stallNudge(ticketId: string): boolean { return this.repo.atomic(() => this.tickets.stallNudge(ticketId)) }
   /**
+   * Start the next Assignment of a ticket whose done list still lacks `items`, or hand a running worker that instruction; a
+   * ticket waiting on a person, or one already continued too often without progress, is left alone (see `Tickets.continueGoal`).
+   * @returns whether a continuation was started.
+   */
+  continueGoal(ticketId: string, items: readonly string[]): boolean { return this.repo.atomic(() => this.tickets.continueGoal(ticketId, items)) }
+  /**
    * Queue a message for the Channel its purpose names: an acknowledgement or an answer goes where the person's message was
    * written, attention where the message that raised the question was, else, like a result, to the conversation the ticket
    * started in. A message queued before is not queued again (see `Replies.reply`).
