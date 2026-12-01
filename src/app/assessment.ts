@@ -17,6 +17,12 @@ import type { Effects } from './effects.ts'
 
 /** Schema for a short lowercase kebab-case English ticket worktree name (1–4 words, at most 32 characters). */
 export const WorktreeNameSchema = z.string().max(32).regex(/^[a-z]+(?:-[a-z0-9]+){0,3}$/, 'Use 1–4 short English words in lowercase kebab-case, at most 32 characters').describe('Meaningful short English ticket name, e.g. fix-plan-color. Translate Chinese titles into English; no Chinese, pinyin or generic ticket names. 1–4 lowercase words in kebab-case, at most 32 characters.')
+/**
+ * The done items an accept freezes from the request: what the ticket must deliver for its goal to count as met. A `ready`
+ * report has to account for every one of them, so an agent cannot narrow the goal to the part it finished, and a pull
+ * request ready for review no longer stands for the original request.
+ */
+export const DoneWhenSchema = z.array(z.string().min(1).max(200)).min(1).max(20)
 /** Schema for the main Session's proactive candidate assessment decision (`orchestrator_eval_decide`). */
 export const AssessmentSchema = z.object({
   decision: z.enum(['accept', 'ignore', 'unavailable']),
@@ -27,6 +33,7 @@ export const AssessmentSchema = z.object({
   title: z.string().min(1).max(160),
   worktree_name: WorktreeNameSchema.optional(),
   scope: z.string().max(1500),
+  done_when: DoneWhenSchema.optional().describe('For acceptance: the items the request itself must deliver, one per part of it (a section, a behaviour, a file), each a short imperative phrase in the source language. The ticket\'s ready report has to account for every one of them. Omit only when the request delivers a single thing.'),
   intent_evidence: z.string().trim().min(1).max(700).nullish().describe('For acceptance: the quotes that establish the three facts.'),
   acknowledgement: AcknowledgementSchema.nullish().describe('For acceptance: one sentence in the source language, posted as a reply to the trigger; omit only when a matched rule asks for silence.'),
   reason: z.string().min(1).max(500),

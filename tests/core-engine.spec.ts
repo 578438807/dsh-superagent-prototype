@@ -1056,6 +1056,9 @@ describe('ticket commands', () => {
     // It started from someone's PR and opened its own.
     h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-5' }, false)
     h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-7' }, true)
+    // Its work is reported ready for review, but a close is a milestone: only the report verified against the ticket's own work ends it.
+    h.engine.report(ticketId, { state: 'ready', summary: 'PR ready' })
+    expect(h.repo.tickets.get(ticketId)).not.toHaveProperty('ended')
     h.engine.threadClosed({ source: 'gh', id: 'pr-7' }, 'merged', '2026-09-23T00:00:00Z')
     expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
     // A person's comment resumes it; its ready report ends it again as its own PR did, though the one it started from is open.
@@ -1073,6 +1076,21 @@ describe('ticket commands', () => {
     expect(h.repo.tickets.get(other)).not.toHaveProperty('ended')
     h.engine.threadClosed({ source: 'gh', id: 'pr-8' }, 'closed', '2026-09-23T00:01:00Z')
     expect(h.repo.tickets.get(other)!.ended).toMatchObject({ outcome: 'closed' })
+  })
+  it('keeps a ticket open on a close that arrives before its work was reported ready, and wakes it to verify', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-7' }, true)
+    // The merge lands while the worker's last word was progress: the original goal is not verified, so the ticket stays open.
+    h.engine.report(ticketId, { state: 'progress', summary: 'Two of the four views are reviewed.' })
+    h.engine.threadClosed({ source: 'gh', id: 'pr-7' }, 'merged', '2026-09-23T00:00:00Z')
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket).not.toHaveProperty('ended')
+    expect(ticket.follows).toEqual([expect.objectContaining({ thread: 'gh:pr-7', closed: expect.objectContaining({ outcome: 'merged' }) })])
+    expect(ticket.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining("that close is a milestone, not this ticket's goal met") })])
+    // Once the worker reports ready with its work covered, the milestone it missed ends the ticket.
+    h.engine.report(ticketId, { state: 'ready', summary: 'All four views reviewed.' })
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
   })
   it('stops following a Thread whose Subscription a person removes', () => {
     const h = harness()
@@ -1099,7 +1117,8 @@ describe('ticket commands', () => {
     expect(close('pr-9', 'closed', '2026-09-23T00:00:00Z')).toEqual([])
     expect(h.repo.tickets.get(ticketId)).toMatchObject({ follows: [{ thread: 'gh:pr-9', closed: { outcome: 'closed' } }, { thread: 'gh:pr-10' }] })
     expect(h.repo.tickets.get(ticketId)).not.toHaveProperty('ended')
-    // Its own closes too: it ends as that one did, when it did, once.
+    // Its own closes too: it ends as that one did, when it did, once — now that its work is reported ready.
+    h.engine.report(ticketId, { state: 'ready', summary: 'PR ready' })
     expect(close('pr-10', 'merged', '2026-09-23T00:00:01Z')).toEqual([ticketId])
     expect(h.repo.tickets.get(ticketId)).toMatchObject({ ended: { by: 'executor', outcome: 'merged', at: '2026-09-23T00:00:01.000Z' } })
     expect(close('pr-10', 'merged', '2026-09-23T00:00:01Z')).toEqual([])
@@ -1422,6 +1441,7 @@ describe('final review: close times', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!
     h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-1' }, true)
+    h.engine.report(ticketId, { state: 'ready', summary: 'PR ready' })
     h.tick(30)
     const before = h.repo.tickets.get(ticketId)!.updatedAt
     // GitHub gives whole seconds, and the PR merged before the ticket's last change.

@@ -37,7 +37,7 @@ describe('a ticket carries its declaration and its workers\' requests', () => {
     h.runtime.receive(trigger)
     await h.runtime.idle()
     const result = await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'Check the site', worktree_name: 'check-site',
-      acknowledgement: '收到，检查站点。', tools: ['web-local'] })
+      acknowledgement: '收到，检查站点。', tools: ['web-local'], done_when: ['Check the site'] })
     await h.runtime.idle()
     const ticket = h.runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
     expect(ticket.tools).toEqual(['web-local'])
@@ -49,7 +49,7 @@ describe('a ticket carries its declaration and its workers\' requests', () => {
     h.runtime.receive({ ...request, tools: ['browser'] })
     await h.runtime.idle()
     const result = await h.route({ kind: 'accept', trigger_id: request.id, title: 'Open the page', worktree_name: 'open-page',
-      acknowledgement: '收到，打开页面。' })
+      acknowledgement: '收到，打开页面。', done_when: ['Open the page'] })
     await h.runtime.idle()
     const ticket = h.runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
     expect(ticket.tools).toEqual(['browser'])

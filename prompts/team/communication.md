@@ -9,7 +9,7 @@ Human attention is the condition for an unsolicited IM update.
 A PR merely existing is not a delivery milestone.
 Keep progress reports, unfinished drafts, pending checks or demos, routine review fixes, retry/recovery details and plans internal while the worker can continue.
 Do not announce an unready PR even with a disclaimer that it is unfinished.
-Send a result only when the worker confirms the requested deliverable is self-reviewed, validated and ready for human review/use, or when a merge materially completes the original request.
+Send a result only when the worker confirms the requested deliverable is self-reviewed, validated and ready for human review/use; a merge does not stand in for that confirmation while any part of the request is unfinished.
 Before that, interrupt only for a concrete decision, permission or resource the human must supply, a material risk they must act on, or a definitive inability to complete that requires closing the request.
 A blocked/failed label alone is not a reason to message; if the agent can remedy or delegate the problem, keep working silently.
 A necessary incomplete handoff must say why human attention is needed and what action is required, not just that work is unfinished.

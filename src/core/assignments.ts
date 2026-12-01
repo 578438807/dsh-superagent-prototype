@@ -1,8 +1,8 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, reportEnded, runningAssignment } from './model.ts'
-import type { ReportState, Ticket } from './model.ts'
+import { latestAssignment, liveTicket, reportEnded, runningAssignment, uncoveredDone } from './model.ts'
+import type { Completion, ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -21,6 +21,13 @@ export interface WorkerReport {
   need_more?: boolean
   /** A ready report whose round found nothing new to do, so a cron loop window stops asking until the next one. */
   no_new_work?: boolean
+  /**
+   * What the report delivers against the ticket's done list: one entry per frozen item (`mandate.done_when`) or per part of
+   * the request the worker claims, each `done` with its evidence, `waived`, or `open` while work is left. A `ready` report
+   * that leaves a frozen item out, or marks one `open`, is recorded as `progress`: a pull request ready for review is not
+   * the original goal met.
+   */
+  completion?: Completion[]
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 const EXTENSION_NOTE = 'The host granted this ticket one more assignment because your last progress report asked for it. Continue from where you stopped, do not repeat finished steps, and report the result again when done.'
@@ -97,7 +104,9 @@ export class Assignments extends EnginePart {
   }
   /**
    * Records a worker status report on an open ticket's current assignment, updating `attention`, `answers`, held automated
-   * inputs, and ending the ticket when `dropped` or when `ready` and not waiting on followed threads (`followsDone`).
+   * inputs, and ending the ticket when `dropped` or when `ready` and not waiting on followed threads (`followsDone`). A
+   * `ready` report must also account for the ticket's done list: one that leaves a frozen item (`mandate.done_when`) out, or
+   * marks an item `open`, is recorded as `progress` and keeps the ticket open.
    * @throws UserError for an unknown or ended ticket, an ended assignment, a question combined with a ready result or answer,
    * or a question/answer referencing a non-human or unreached trigger.
    */
@@ -118,32 +127,42 @@ export class Assignments extends EnginePart {
     if (reportEnded(assignment)) { assignment.state = 'running'; delete assignment.endedAt; delete assignment.endedReason }
     else if (assignment.state === 'ended') throw new UserError('assignmentEnded')
     const at = this.now()
+    // A ready report whose done list is not covered is progress: the goal is not met because a milestone was.
+    const uncovered = report.state === 'ready' && !report.no_new_work ? uncoveredDone(ticket.mandate.done_when, report.completion) : []
+    const state: ReportState = uncovered.length ? 'progress' : report.state
+    // The stored summary says why the host read it as progress, so the relay and the ticket card carry the same reason.
+    const summary = uncovered.length ? `${report.summary}\n\nThe host recorded this as progress, not ready: the ticket's done items are not covered (${uncovered.join('; ')}). Report ready only once every frozen item is done or waived with its evidence.` : report.summary
     const previous = ticket.attention
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
     const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
-    const attention = report.question === null || report.state === 'ready' ? undefined : asked
+    const attention = report.question === null || state === 'ready' ? undefined : asked
     if (attention) ticket.attention = attention
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
-    assignment.report = { state: report.state, summary: report.summary, at, ...(report.no_new_work ? { no_new_work: true as const } : {}) }
+    assignment.report = { state, summary, at, ...(report.no_new_work ? { no_new_work: true as const } : {}),
+      ...(report.completion?.length ? { completion: report.completion } : {}) }
+    // The ticket carries the ready report a close ends on: a report that leaves work withdraws it, and a host note about an
+    // idle turn does not, or a person's thanks arriving after the report would erase the verification a merge ends on.
+    if (state === 'ready') ticket.verifiedAt = at
+    else if (state === 'progress' || state === 'blocked' || state === 'failed') delete ticket.verifiedAt
     ticket.updatedAt = at
     // A worker that reports progress with need_more asks for another assignment; the Executor tool already checked the rule budget.
-    if (report.state === 'progress' && report.need_more) {
+    if (state === 'progress' && report.need_more) {
       this.tickets.restart(ticket, assignment, 'extended', EXTENSION_NOTE)
       return this.require(ticketId)
     }
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
-    if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
+    if (state === 'blocked' || state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
     // A worker that reported blocked or failed stops there: its Assignment ends, so it holds no worker slot, while the ticket
     // stays open and waits for a person (see `waitsForPerson`), and a new Assignment takes what reaches it after the report.
-    if (report.state === 'blocked' || report.state === 'failed') this.tickets.endReported(ticket, assignment)
+    if (state === 'blocked' || state === 'failed') this.tickets.endReported(ticket, assignment)
     this.repo.tickets.save(ticket)
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome
     // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells.
-    const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : report.state === 'ready' ? ready : undefined
+    const outcome = state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : state === 'ready' ? ready : undefined
     if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)
     return this.require(ticketId)
   }

@@ -307,7 +307,11 @@ export class Evals extends EnginePart {
     const at = this.now()
     const basis = { ...evaluation.basis, ...(outcome.rules ? { rules: outcome.rules } : {}) }
     const { strength, policyVersion, actor } = evaluation
-    const mandate: Mandate = { strength, policyVersion, basis, actor, scope: outcome.scope }
+    // One entry per frozen item, trimmed and deduped: two assessments may restate one item in the same words.
+    const doneWhen = outcome.done_when?.map(item => item.trim()).filter(item => item.length > 0)
+    const frozen = doneWhen?.length ? [...new Set(doneWhen)] : undefined
+    const mandate: Mandate = { strength, policyVersion, basis, actor, scope: outcome.scope,
+      ...(frozen ? { done_when: frozen } : {}) }
     const ticketId = key('ticket', evaluation.id)
     const audit = outcome.audit ? { audit: outcome.audit } : {}
     const decision = this.finish(thread, evaluation, { kind: 'accept', reason: reasonOf(outcome.reason), ...audit, mandate, ticketId })
