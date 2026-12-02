@@ -137,6 +137,30 @@ export interface Mandate {
   basis: MandateBasis
   actor: ActorRef
   scope: string
+  /**
+   * The done items the accept froze from the request, such as the sections a report must deliver: a `ready` report has to
+   * account for every one of them, so an agent cannot narrow the goal to the part it finished.
+   */
+  done_when?: string[]
+}
+
+/**
+ * One item of a ticket's done list as a report claims it: `done` with its evidence, `waived` when it is deliberately not
+ * done, or `open` when work is left, which keeps the report from counting as ready.
+ */
+export interface Completion { item: string; status: 'done' | 'waived' | 'open'; evidence?: string }
+
+const normalizeItem = (text: string): string => text.replace(/\s+/g, ' ').trim().toLowerCase()
+
+/**
+ * The done items a `ready` report leaves uncovered: each frozen item (`mandate.done_when`) without a `done` or `waived`
+ * claim, and each item the report itself marks `open`. Empty means the report may count as ready.
+ */
+export function uncoveredDone(frozen: readonly string[] | undefined, completion: readonly Completion[] | undefined): string[] {
+  const claimed = new Set((completion ?? []).filter(entry => entry.status !== 'open').map(entry => normalizeItem(entry.item)))
+  const missing = (frozen ?? []).filter(item => !claimed.has(normalizeItem(item)))
+  const open = (completion ?? []).filter(entry => entry.status === 'open').map(entry => entry.item)
+  return [...missing, ...open.filter(item => !missing.some(other => normalizeItem(other) === normalizeItem(item)))]
 }
 
 /** Active trigger evaluation on a thread; at most one exists per thread. */
@@ -229,7 +253,7 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string; no_new_work?: boolean }
+  report?: { state: ReportState; summary: string; at: string; no_new_work?: boolean; completion?: Completion[] }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -300,6 +324,17 @@ export interface Ticket {
   /** A route fixed for this ticket alone, independent of later shared executor changes. */
   model?: { provider: string; model: string; reasoningEffort?: string }
   mandate: Mandate
+  /**
+   * When its worker last reported `ready` with the ticket's done list covered. A close of a followed Thread ends the ticket
+   * only from here, and a later report that leaves work (`progress`, `blocked`, `failed`) clears it again, while the host's
+   * own `waiting` note about an idle turn leaves it standing.
+   */
+  verifiedAt?: string
+  /**
+   * The host's own continuations of this ticket: when the last one started, how many ran in a row without the done list
+   * shrinking, and how many items were left then. A worker that stops early is started again rather than prodded by a person.
+   */
+  continued?: { at: string; count: number; remaining: number }
   /** The Channels of the messages it was accepted from, which its replies go to. */
   channels: ChannelRef[]
   /** When, by whom, and how the ticket ended, with a person's or the host's reason beyond the outcome; an open ticket has none. */

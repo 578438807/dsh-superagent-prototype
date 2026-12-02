@@ -26,8 +26,9 @@ function cardState(ticket: Ticket): TicketCardState {
 export function ticketCard(ticket: Ticket, stall?: WorkerStall) {
   const ended = ticket.ended && { at: ticket.ended.at, by: ticket.ended.by, reason: ticket.ended.reason ?? ticket.ended.outcome }
   const { attention } = ticket
-  return { ticket_id: ticket.id, title: ticket.title, state: stall ? 'idle' : cardState(ticket), strength: ticket.mandate.strength,
+return { ticket_id: ticket.id, title: ticket.title, state: stall ? 'idle' : cardState(ticket), strength: ticket.mandate.strength,
     ...(stall ? { stall } : {}),
+    ...(ticket.mandate.done_when?.length ? { done_when: ticket.mandate.done_when } : {}),
     ...(pullOf(ticket) ? { pr_number: pullOf(ticket) } : {}), ...(ended ? { ended } : {}),
     ...(attention ? { attention: { question: attention.question, ...attention.triggerId ? { trigger_id: attention.triggerId } : {} } } : {}),
     ...(ticket.tools?.length ? { tools: ticket.tools } : {}),

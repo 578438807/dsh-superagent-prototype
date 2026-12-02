@@ -2,7 +2,7 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { feishu, startRuntime, type Host, done } from './fixtures/host.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -26,7 +26,7 @@ async function gatedTicket(hard: string[], maxExtensions = 0) {
 
 it('turns a ready report into failed when a hard check rejects it, records the run, and leaves the ticket open', async () => {
   const { ticket, sessionId } = await gatedTicket(['file: proof.txt'])
-  const result = await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done.' }) as { notification: string }
+  const result = await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done.', completion: done() }) as { notification: string }
   expect(result.notification).toBeDefined()
   const after = h.runtime.store.tickets.get(ticket.id)!
   expect(after.ended).toBeUndefined()
@@ -42,7 +42,7 @@ it('turns a ready report into failed when a hard check rejects it, records the r
 it('passes a ready report whose hard checks hold, ending the ticket and recording a passing run', async () => {
   const { ticket, sessionId } = await gatedTicket(['file: proof.txt'])
   writeFileSync(join(ticket.execution!.directory, 'proof.txt'), 'evidence')
-  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done, proof attached.' })
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done, proof attached.', completion: done() })
   const after = h.runtime.store.tickets.get(ticket.id)!
   expect(after.ended).toBeDefined()
   expect(h.runtime.store.ruleRuns.recent('gated', 5)[0]).toMatchObject({ ruleId: 'gated', hardPassed: true, softPassed: true })

@@ -1,6 +1,6 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
-import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { latestReport, liveTicket, uncoveredDone, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { appendFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Commands } from '../../infra/commands.ts'
@@ -97,10 +97,15 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
         need_more: z.boolean().optional().describe('With state=progress: ask the host for one more assignment when the rule budget allows it; the host decides.'),
         no_new_work: z.boolean().optional().describe('With state=ready: this round found nothing new to do, so a cron loop window stops asking this job until the next window. The summary must name the artifact that did not change; without it the report is judged by acceptance as usual.'),
-        tool_request: z.array(z.object({ tool: z.string().trim().min(1).max(60),
+tool_request: z.array(z.object({ tool: z.string().trim().min(1).max(60),
           capability: z.string().trim().min(1).max(60).optional(),
           reason: z.string().trim().min(1).max(200) }).strict()).max(6).optional()
           .describe('Tools you need and this ticket did not declare, each with the reason it was needed: recorded on the ticket for the main Session, which decides whether to grant it. A request grants nothing by itself, and you cannot install, unmask or approve a tool.'),
+        completion: z.array(z.object({
+          item: z.string().min(1).max(200).describe("One done item: a frozen item of the ticket's done list, verbatim, or a part of the request this report covers."),
+          status: z.enum(['done', 'waived', 'open']).describe('done with its evidence, waived as deliberately not delivered, or open while work is left.'),
+          evidence: z.string().min(1).max(400).optional().describe('What proves it: a file, a PR, a command and its result.'),
+        }).strict()).max(20).optional().describe("With state=ready: what the report delivers against the ticket's done list, one entry per frozen item or claimed part. A missing frozen item, or an item marked open, makes the host record the report as progress."),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
@@ -122,6 +127,11 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             summary = `${summary}\n\n${approval.reasons.join(' | ')}`
           }
         }
+        // A ready report has to account for the ticket's done list: a pull request ready for review is not the goal met.
+        // Tickets records the downgrade itself, so the state answered here is the one it stored, and the uncovered items
+        // are told back so the worker finishes them instead of assuming its claim was accepted. A no-new-work round is
+        // exempt: it freezes nothing to deliver, and its rule's acceptance judges it.
+        const uncovered = state === 'ready' && !idle ? uncoveredDone(current.mandate.done_when, args.completion) : []
         // Acceptance is the host's own verdict on "done": it runs before the report is recorded, so a worker cannot call
         // something ready that its rule's acceptance rejects. Only a ready report is judged; any other state stands as sent.
         // A report that says this round found nothing new is an honest stop, not a failure: the hard checks still run, so the
@@ -184,12 +194,15 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}), ...(needMore ? { need_more: true } : {}),
             // Recorded only when the host accepted it as an idle round, so a report that bypassed nothing, or was failed on
             // the way, never carries the flag that stops a loop window.
-            ...(idle && state === 'ready' ? { no_new_work: true } : {}) }
+            ...(idle && state === 'ready' ? { no_new_work: true } : {}),
+            ...(args.completion?.length ? { completion: args.completion } : {}) }
           const updated = host.engine.report(ticketId, report)
           const relay = reportRelay(updated, report)
           if (relay) host.sessions.relay(relay.id, relay.text)
           const notification = relay ? 'orchestrator' : 'internal_only'
-          return { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}),
+// The stored state, not the sent one: a ready report the host downgraded to progress answers as progress.
+          return { reported: true, state: latestReport(updated)?.state ?? state, notification, ...(uncovered.length ? { uncovered } : {}),
+            ...(updated.attention ? { attention: updated.attention } : {}),
             ...(args.tool_request?.length ? { tool_request: 'recorded for the main Session; a request grants nothing' } : {}) }
         })
       },

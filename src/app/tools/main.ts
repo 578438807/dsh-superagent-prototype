@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
-import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
+import { AssessmentSchema, DoneWhenSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
@@ -52,7 +52,8 @@ const RouteItemSchema = z.object({
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
-  tools: z.array(z.string().trim().min(1).max(60)).max(8).nullish().describe('accept: the tools or capabilities the ticket declares beyond the worker baseline, such as web-local for a real browser; omit to keep the baseline alone. A declaration names what the work needs, and never grants what the profile does not have.'),
+tools: z.array(z.string().trim().min(1).max(60)).max(8).nullish().describe('accept: the tools or capabilities the ticket declares beyond the worker baseline, such as web-local for a real browser; omit to keep the baseline alone. A declaration names what the work needs, and never grants what the profile does not have.'),
+  done_when: z.array(z.string().min(1).max(200)).min(1).max(20).nullish().describe('accept: the items the original request itself must deliver, one per part of it (a section, a behaviour, a file), each a short imperative phrase in the source language. The ticket\'s worker has to account for every one of them with evidence before it may report ready, so the goal cannot be narrowed to the part that a pull request covers.'),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
@@ -65,16 +66,23 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
-  tools: { check: z.array(z.string().trim().min(1).max(60)).max(8), reads: ['accept'], needs: [] },
+tools: { check: z.array(z.string().trim().min(1).max(60)).max(8), reads: ['accept'], needs: [] },
+  // An accept freezes the request's own done items, so every explicit request starts with a checklist instead of a title.
+  done_when: { check: DoneWhenSchema, reads: ['accept'], needs: ['accept'] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
+}
+/** Whether a field's value is empty: an absent one, a blank string, or an empty list. */
+function blank(value: unknown): boolean {
+  if (value === undefined || value === null) return true
+  if (typeof value === 'string') return value.trim() === ''
+  return Array.isArray(value) && value.length === 0
 }
 /** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
 function invalid(item: RouteItem): string | undefined {
   for (const [field, { check, reads, needs }] of Object.entries(FIELDS) as [Field, typeof FIELDS[Field]][]) {
     const value = item[field]
     if (!reads.includes(item.kind)) continue
-    // A field may be a list (`tools`): empty is missing, and the field's own check judges the entries.
-    if (value === undefined || value === null || (Array.isArray(value) ? value.length === 0 : value.trim() === '')) {
+if (blank(value)) {
       if (needs.includes(item.kind)) return `${item.kind} needs ${field}`
       continue
     }
@@ -98,7 +106,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note,
+acknowledgement: item.acknowledgement!, name: item.worktree_name!, done_when: item.done_when ?? undefined, ...note,
         ...(item.tools?.length ? { tools: item.tools } : {}) })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
