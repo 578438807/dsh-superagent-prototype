@@ -461,6 +461,10 @@ export async function missingProducts(repo: string, job: CronJob): Promise<strin
  * as bytes, and a missing one contributes a fixed marker rather than dropping out of the comparison. A `*` path hashes the
  * sorted list of matching file names, so a dated report changes the fingerprint exactly when a new file appears.
  */
+// ponytail: products are read from the configured checkout, which is the main one; a worker writes its products in
+// its own ticket worktree, so a round that lands nothing in the main checkout reads as idle until it is merged.
+// That is deliberate — a ticket or a PR is not a product — but it is a ceiling: fingerprint the round's ticket
+// directory instead when the gate must judge a single round rather than what landed.
 export async function productsFingerprint(repo: string, job: CronJob): Promise<string | undefined> {
   const paths = declared(job)
   if (!paths.length) return undefined
