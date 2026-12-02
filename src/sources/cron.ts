@@ -324,17 +324,36 @@ function openFor(ctx: SourceContext, job: string): string[] {
  * no `heavy` flag never blocks anything. Rounds that already reported failed or blocked are concluded, not running, so
  * they do not hold the machine and do not block the next heavy job.
  */
-function heavyBusy(ctx: SourceContext, self: string): boolean {
+function heavyBusy(ctx: SourceContext, at: Date, self: string): boolean {
   const config = ctx.config<CronConfig>(SOURCE)
-  const heavy = new Set((config?.jobs ?? []).filter(job => job.heavy === true && job.job !== self).map(job => job.job))
-  if (heavy.size === 0) return false
-  return ctx.tickets.open().some(ticket => {
-    if (concluded(ctx, ticket.id)) return false
-    return ticket.origin.triggerIds.some(id => {
+  const heavy = (config?.jobs ?? []).filter(job => job.heavy === true && job.job !== self)
+  if (heavy.length === 0) return false
+  const holding = new Set<string>()
+  for (const ticket of ctx.tickets.open()) {
+    if (concluded(ctx, ticket.id)) continue
+    for (const id of ticket.origin.triggerIds) {
       const job = (ctx.triggers.get(id)?.meta as { job?: string } | undefined)?.job
-      return job !== undefined && heavy.has(job)
-    })
-  })
+      if (job !== undefined) holding.add(job)
+    }
+  }
+  for (const job of heavy) {
+    if (holding.has(job.job)) return true
+    // A round that was fired a moment ago has no ticket yet: the evaluator holds it for up to ten minutes. Counting its
+    // trigger keeps two heavy jobs from starting in the same tick after an outage, when neither ticket exists to block
+    // the other. A judged round without a ticket was filtered, and no longer holds the machine.
+    if (job.window === undefined) continue
+    const day = loopDay(job.window, at)
+    const round = ctx.state.get(KV.cron.round(job.job, day)) ?? 0
+    if (round === 0) continue
+    const trigger = ctx.triggers.get(key('loop', job.job, day, String(round)))
+    if (trigger === undefined) continue
+    if (at.getTime() - Date.parse(trigger.at) > HEAVY_HOLD_MS) continue
+    const claimed = ctx.tickets.open().some(ticket => ticket.origin.triggerIds.includes(trigger.id))
+    if (claimed) continue
+    if (ctx.decisions.byThread(`${SOURCE}:${job.job}:${day}:${round}`).length > 0) continue
+    return true
+  }
+  return false
 }
 
 /**
@@ -526,6 +545,9 @@ const IGNORE_BACKOFF_MS = 15 * 60_000
 /** A job that keeps having nothing to do is woken at most this seldom, so an idle window costs a few assessments rather than one per quarter hour. */
 const IGNORE_BACKOFF_MAX_MS = 4 * 60 * 60_000
 
+/** A heavy round still being evaluated holds the machine for at most this long, so a lost verdict cannot block the night. */
+const HEAVY_HOLD_MS = 2 * 60 * 60_000
+
 /**
  * How long to wait before asking the job for another round.
  *
@@ -626,7 +648,7 @@ export async function loopStep(ctx: SourceContext, repo: string, job: CronJob, a
   if (live.length > 0) return
   // A memory-bound job does not start while another one is still running: measured 9.0-9.1 GB per combo shard on this
   // machine, so two at once swap. The guard reads the other jobs' open tickets, so it needs no extra state.
-  if (job.heavy === true && heavyBusy(ctx, job.job)) return
+  if (job.heavy === true && heavyBusy(ctx, at, job.job)) return
   let last = ctx.state.get(KV.cron.round(job.job, day)) ?? 0
   // The round ledger must agree with the trigger ledger: a round the trigger ledger does not hold was never delivered
   // (a crash between receive and the ledger write), so the cursor goes back instead of silently skipping that round.
@@ -675,10 +697,36 @@ function lastRoundAlarm(ctx: SourceContext, job: CronJob, day: string, last: num
   if (last <= 0) return
   const trigger = ctx.triggers.get(key('loop', job.job, day, String(last)))
   if (!trigger) return
-  if (ctx.decisions.byThread(`${SOURCE}:${job.job}:${day}:${last}`).length > 0) return
-  if (at.getTime() - Date.parse(trigger.at) < DECISION_WAIT_MS) return
-  if (!once(ctx, 'decision', job.job, `${day}#${last}`)) return
-  ctx.report(SOURCE, health('error', 'noDecision', { job: job.job, day, slot: `${day} round ${last}` }))
+  const decisions = ctx.decisions.byThread(`${SOURCE}:${job.job}:${day}:${last}`)
+  if (decisions.length === 0) {
+    if (at.getTime() - Date.parse(trigger.at) < DECISION_WAIT_MS) return
+    if (!once(ctx, 'decision', job.job, `${day}#${last}`)) return
+    ctx.report(SOURCE, health('error', 'noDecision', { job: job.job, day, slot: `${day} round ${last}` }))
+    return
+  }
+  noteIgnored(ctx, job.job, day, last, decisions[decisions.length - 1])
+}
+
+/** Consecutive rounds the assessor refused with no ticket: nothing runs, and the window looks merely quiet. */
+const IGNORED_ROUNDS_ALARM = 3
+
+/**
+ * A refused round leaves no ticket and no product, so the loop reads as busy while nothing happens. Three in a row is
+ * an invisible wall: it is reported once a day, with the round that was refused, so the admission can be looked at.
+ */
+function noteIgnored(ctx: SourceContext, job: string, day: string, round: number, decision: unknown): void {
+  const kind = (decision as { kind?: string } | undefined)?.kind
+  const seen = ctx.state.get(KV.cron.ignored(job))
+  if (kind !== 'ignore') {
+    if (seen !== undefined && seen.rounds > 0) ctx.state.set(KV.cron.ignored(job), { day, round, rounds: 0 })
+    return
+  }
+  if (seen !== undefined && seen.day === day && seen.round === round) return
+  const rounds = seen !== undefined && seen.day === day ? seen.rounds + 1 : 1
+  ctx.state.set(KV.cron.ignored(job), { day, round, rounds })
+  if (rounds < IGNORED_ROUNDS_ALARM) return
+  if (!once(ctx, 'ignored', job, day)) return
+  ctx.report(SOURCE, health('error', 'roundIgnored', { job, day, round: String(round), rounds: String(rounds) }))
 }
 
 /**

@@ -225,6 +225,45 @@ it('keeps a heavy job from starting while another heavy job holds an open ticket
   } finally { await rm(repo, { recursive: true, force: true }) }
 })
 
+// A round fired a moment ago has no ticket yet: the evaluator may hold it for ten minutes. Counting only open tickets
+// let both heavy jobs start in the same tick after a restart, which is how 2026-12-03 opened two 9 GB runs at once.
+it('keeps a heavy job from starting while another heavy round is still being evaluated', async () => {
+  const repo = await mkdtemp(join(tmpdir(), 'cron-heavy-pending-'))
+  try {
+    const jobs = [
+      { job: 'daily-strategy', cron: '10 0 * * *', title: '', onlyTradingDays: false, heavy: true, brief: '', stallMinutes: 45,
+        loop: true, window: { start: '00:10', cutoff: '06:00', hardStop: '06:30' } },
+      { job: 'daily-learn', cron: '50 23 * * *', title: '', onlyTradingDays: false, heavy: true, brief: '', stallMinutes: 45,
+        loop: true, window: { start: '23:50', cutoff: '06:00', hardStop: '06:30' } },
+    ]
+    const at = new Date('2026-11-16T00:10:00+08:00')
+    const triggerId = key('loop', 'daily-learn', '2026-11-15', '1')
+    const received: string[] = []
+    let judged = false
+    const ctx = {
+      config: () => ({ repo, jobs }),
+      state: { get: (k: string) => k === 'cron-round:daily-learn:2026-11-15' ? 1 : 0, set: () => {}, keys: () => [] },
+      threads: { get: () => undefined, describe: () => {} },
+      triggers: {
+        get: (id: string) => id === triggerId
+          ? { id: triggerId, at: new Date(at.getTime() - 60_000).toISOString(), meta: { job: 'daily-learn' } }
+          : undefined,
+      },
+      tickets: { open: () => [], get: () => undefined },
+      decisions: { byThread: () => judged ? [{ id: 'judged' }] : [] },
+      receive: async (t: { id: string }) => { received.push(t.id); return 'stored' },
+      report: () => {},
+    } as unknown as SourceContext
+    // The other heavy round is still with the evaluator, so this one waits.
+    await loopStep(ctx, repo, jobs[0] as never, at)
+    expect(received).toEqual([])
+    // Once the round is judged and produced no ticket, the machine is free again.
+    judged = true
+    await loopStep(ctx, repo, jobs[0] as never, new Date('2026-11-16T00:11:00+08:00'))
+    expect(received).toHaveLength(1)
+  } finally { await rm(repo, { recursive: true, force: true }) }
+})
+
 // --- scheduling gates: catch-up, retries, silent-failure alarms, ledger agreement -------------------------------
 interface HarnessOptions {
   result?: 'stored' | 'duplicate' | 'filtered'
@@ -297,6 +336,26 @@ it('reports a fired slot that never got a decision', async () => {
     triggers: { [key('cron', 'reach-data', slot)]: { at: '2026-11-09T19:30:00.000Z', meta: { job: 'reach-data' } } } })
   await inspectSlot(h.ctx, '', plainJob(), new Date('2026-11-09T20:00:00.000Z'))
   expect(h.healths.at(-1)).toMatchObject({ state: 'error', code: 'noDecision' })
+})
+
+// A round the assessor refused leaves no ticket and no product: the window looks quiet while nothing runs at all.
+it('names three refused rounds in a row as an error instead of idling', async () => {
+  const day = '2026-11-15'
+  const decisions: Record<string, unknown[]> = {}
+  const triggers: Record<string, unknown> = {}
+  for (const round of [1, 2, 3]) {
+    const thread = `cron:daily-learn:${day}:${round}`
+    decisions[thread] = [{ kind: 'ignore' }]
+    triggers[key('loop', 'daily-learn', day, String(round))] = { at: '2026-11-16T00:00:00.000Z', meta: { job: 'daily-learn' } }
+  }
+  const h = harness({ decisions, triggers,
+    state: { [`cron-round:daily-learn:${day}`]: 3, 'cron-ignored:daily-learn': { day, round: 2, rounds: 2 } } })
+  await loopStep(h.ctx, '', loop(), new Date('2026-11-16T00:30:00+08:00'))
+  expect(h.healths.at(-1)).toMatchObject({ state: 'error', code: 'roundIgnored' })
+  // Reported once a day: the same round does not spam the panel on every tick.
+  const before = h.healths.length
+  await loopStep(h.ctx, '', loop(), new Date('2026-11-16T00:31:00+08:00'))
+  expect(h.healths.length).toBe(before)
 })
 
 // A report job that runs but writes nothing new is an alarm, never a silent stop; two days of it is an error.

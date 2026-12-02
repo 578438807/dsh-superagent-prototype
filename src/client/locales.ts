@@ -841,6 +841,7 @@ const TEXT = {
   'healthCode.calendarStale': ['{job}：交易日历无法判定 {day}（{detail}），跑一次 make_calendar.py', HEALTH_TEXT.calendarStale],
   'healthCode.roundGap': ['{job}：{day} 第 {round} 轮的触发不存在，轮次游标已回退', HEALTH_TEXT.roundGap],
   'healthCode.stalled': ['{job}：{count} 张票 {minutes} 分钟没动静，已停止，槽位将重试', HEALTH_TEXT.stalled],
+  'healthCode.roundIgnored': ['{job}：{day} 连续 {rounds} 轮被评估器拒收（最新第 {round} 轮），本岗没有在跑', HEALTH_TEXT.roundIgnored],
 } as const satisfies Record<string, readonly [string, string]>
 export type DshSuperagentKey = keyof typeof TEXT
 const language = (index: 0 | 1) => Object.fromEntries(Object.entries(TEXT).map(([key, pair]) => [key, pair[index]])) as Record<DshSuperagentKey, string>

@@ -27,6 +27,7 @@ export const HEALTH_TEXT = {
   calendarStale: '{job}: the trading calendar cannot decide {day} ({detail}); run make_calendar.py',
   roundGap: '{job}: round {round} of {day} has no trigger; the round cursor moved back',
   stalled: '{job}: {count} ticket(s) untouched for {minutes} minutes were stopped; the slot retries',
+  roundIgnored: '{job}: {rounds} rounds in a row were refused on {day} (last round {round}); nothing is running',
 } as const
 export type HealthCode = keyof typeof HEALTH_TEXT
 export type Health = { state: 'starting' | 'ready' | 'paused' | 'error'; detail: string; at?: string; code?: HealthCode; values?: Record<string, string> }

@@ -65,6 +65,7 @@ export const KV = {
     product: family<{ fingerprint: string; judged?: 'idle' | 'progress' }, [job: string, day: string, round: number]>('cron-product:'),
     mark: family<string, [what: string, job: string, slot: string]>('cron-mark:'),
     idle: family<{ day: string; days: number }, [job: string]>('cron-idle:'),
+    ignored: family<{ day: string; round: number; rounds: number }, [job: string]>('cron-ignored:'),
     plan: record<string>('cron-plan') },
   /** Local Source: the content hash already seen for one task file, so an unchanged file is not re-ingested. */
   local: { seen: family<{ hash: string }, [file: string]>('local-seen:') },
