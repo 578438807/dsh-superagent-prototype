@@ -17,6 +17,16 @@ export const HEALTH_TEXT = {
   skipHoliday: 'Not a trading day ({day}); nothing to do',
   dup: 'Already fired for {day}',
   badCron: 'Unusable cron expression: {cron}',
+  missedSlots: '{job}: skipped {count} older slot(s), catching up the newest one ({slot})',
+  fireFailed: '{job}: delivery failed {count} time(s) for {slot} ({detail}); retrying with backoff',
+  fireDropped: '{job}: gave up on {slot} after the catch-up window',
+  noDecision: '{job}: {slot} fired but no decision arrived within 20 minutes; check the assessor',
+  productsIdle: '{job}: {day} finished but {detail} did not change; the window stops asking',
+  noProduct: '{job}: nothing new for {day} two days in a row ({detail}); check the consumer or the job',
+  productMissing: '{job}: declared products are missing: {detail}',
+  calendarStale: '{job}: the trading calendar cannot decide {day} ({detail}); run make_calendar.py',
+  roundGap: '{job}: round {round} of {day} has no trigger; the round cursor moved back',
+  stalled: '{job}: {count} ticket(s) untouched for {minutes} minutes were stopped; the slot retries',
 } as const
 export type HealthCode = keyof typeof HEALTH_TEXT
 export type Health = { state: 'starting' | 'ready' | 'paused' | 'error'; detail: string; at?: string; code?: HealthCode; values?: Record<string, string> }

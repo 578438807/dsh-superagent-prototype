@@ -1,7 +1,16 @@
-/** Cron Source: turns a five-field schedule into one Trigger per fire, so recurring work needs no external scheduler. */
+/**
+ * Cron Source: turns a five-field schedule into one Trigger per scheduled slot, so recurring work needs no external
+ * scheduler.
+ *
+ * The schedule is a *ledger*, not a timer: every tick enumerates the slots that should have fired since the last settled
+ * one and compares them with what the ticket ledger already holds. That gives at-least-once delivery (a crash between
+ * receive and the ledger write re-delivers instead of dropping), bounded catch-up after downtime, and an explicit record
+ * for every slot that was skipped, retried or dropped. A silent skip is the one outcome this module must never produce.
+ */
 import type { Context } from '@deepseek-ai/cordis'
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
+import { gunzipSync } from 'node:zlib'
 import { join } from 'node:path'
 import { key } from '../core/index.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
@@ -16,12 +25,30 @@ const OFFSET = 8 * 3600_000
 /** Longest a schedule may wait for its next fire before it is reported as unusable. */
 const HORIZON_DAYS = 366
 
+/** How far back a missed slot is still worth firing. Older ones are recorded as missed and only the newest is caught up. */
+const CATCHUP_MS = 12 * 3600_000
+/** One reconciliation pass over every job. */
+const TICK_MS = 30_000
+/** Retry waits after a failed delivery: 1, 2, 4, 8, then 15 minutes. */
+const RETRY_BASE_MS = 60_000
+const RETRY_MAX_MS = 15 * 60_000
+/** How long a fired slot may sit without a decision before it is reported: the assessor failing must not look like work. */
+const DECISION_WAIT_MS = 20 * 60_000
+/** Consecutive idle days before a job that writes nothing is an error rather than a warning. */
+const IDLE_ESCALATE_DAYS = 2
+/** A calendar older than this cannot decide today: weekends plus a long holiday still fit inside it. */
+const CALENDAR_MAX_AGE_DAYS = 14
+
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/
 const LoopWindowSchema = z.object({
   start: z.string().regex(HHMM).default('23:00'),
   cutoff: z.string().regex(HHMM).default('17:50'),
   hardStop: z.string().regex(HHMM).default('18:40'),
 }).strict()
+const integer = (min: number, max: number) => z.preprocess(
+  value => typeof value === 'string' && value.trim() !== '' ? Number(value) : value,
+  z.number().int().min(min).max(max),
+)
 const JobSchema = z.object({
   job: z.string().trim().min(1).max(40),
   cron: z.string().trim().min(1).max(80),
@@ -30,8 +57,12 @@ const JobSchema = z.object({
   onlyTradingDays: z.union([z.boolean(), z.enum(['true', 'false'])]).default(true).transform(value => value === true || value === 'true'),
   loop: z.boolean().optional(),
   window: LoopWindowSchema.optional(),
-  /** Repo-relative product paths (`,`/`;`/newline separated) whose content decides whether a completed loop round added anything. */
+  /** Repo-relative product paths (`,`/`;`/newline separated, `*` allowed in the file name) whose content decides whether a slot added anything. */
   products: z.string().trim().max(2000).optional(),
+  /** What this job is for, injected into the trigger text so the worker reads its own objective instead of guessing it. */
+  brief: z.string().trim().max(600).default(''),
+  /** A live ticket older than this is stalled: it is stopped and the slot retried instead of waiting forever. */
+  stallMinutes: integer(10, 240).default(45),
   /**
    * A job whose rounds are memory-bound (the combo backtest peaks at ~9.2 GB per shard here). Two of them at once exhaust the
    * machine, so a heavy job waits while another heavy job holds an open ticket. This replaces the removed
@@ -41,20 +72,20 @@ const JobSchema = z.object({
 }).strict()
 export type CronJob = z.infer<typeof JobSchema>
 
-const CronConfigSchema = z.object({
+export const CronConfigSchema = z.object({
   repo: z.string().trim().max(400).default(''),
-  jobs: z.array(JobSchema).min(1).default(() => [{ job: 'daily', cron: '30 19 * * 1-5', title: '', onlyTradingDays: true }]),
+  jobs: z.array(JobSchema).min(1).default(() => [{ job: 'daily', cron: '30 19 * * 1-5', title: '', onlyTradingDays: true, brief: '', stallMinutes: 45 }]),
 }).strict()
 export type CronConfig = z.infer<typeof CronConfigSchema>
 
 export const cronKind: SourceKind<CronConfig> = {
   kind: SOURCE,
   title: { zh: '定时任务', en: 'Schedule' },
-  description: { zh: '按 cron 表达式定时产生一次工作请求；交易日判断与去重都在这一处完成。', en: 'Produces one work request per cron fire; trading-day checks and de-duplication live here.' },
+  description: { zh: '按 cron 表达式把每个应发生的槽位变成一次工作请求；补跑、重试、交易日判断、去重与空转告警都在这一处完成。', en: 'Turns every schedule slot that should have fired into one work request; catch-up, retries, trading-day checks, de-duplication and idle alarms all live here.' },
   schema: CronConfigSchema,
   fields: [
     { key: 'jobs', type: 'rows', label: { zh: '定时任务', en: 'Jobs' },
-      hint: { zh: '每行一个任务：标识、五段 cron（分 时 日 月 周，支持 *、a-b、a,b、*/n）、显示名、是否只在交易日触发、产物路径（逗号分隔，留空则不按产物判空转）。同一天同一个任务只产生一次 Trigger。', en: 'One job per row: name, five-field cron (minute hour day month weekday; supports *, a-b, a,b and */n), display title, trading-day check, and product paths whose content decides whether a loop round added anything. One Trigger per job per day.' },
+      hint: { zh: '每行一个任务：标识（必须等于 policy 的岗位 id）、五段 cron（分 时 日 月 周，支持 *、a-b、a,b、*/n）、显示名、是否只在交易日触发、产物路径（逗号分隔，支持 * 通配，留空则不按产物判空转）、岗位职责、内存重任务。每 30 秒对账一次：停机后按槽位补跑，失败按 1/2/4/8/15 分钟重试。', en: 'One job per row: name (must equal a policy rule id), five-field cron (minute hour day month weekday; supports *, a-b, a,b and */n), display title, trading-day check, product paths whose content decides whether a slot added anything, the job brief, and the memory-bound flag. Reconciled every 30s: missed slots catch up, failures retry after 1/2/4/8/15 minutes.' },
       columns: [
         { key: 'job', type: 'text', label: { zh: '任务标识', en: 'Job name' } },
         { key: 'cron', type: 'text', label: { zh: 'cron 表达式', en: 'Cron expression' } },
@@ -62,9 +93,13 @@ export const cronKind: SourceKind<CronConfig> = {
         { key: 'onlyTradingDays', type: 'select', label: { zh: '只在交易日', en: 'Trading days only' },
           options: [{ value: 'true', label: { zh: '是', en: 'Yes' } }, { value: 'false', label: { zh: '否', en: 'No' } }] },
         { key: 'products', type: 'text', optional: true, label: { zh: '产物指纹', en: 'Product paths' } },
+        { key: 'brief', type: 'text', optional: true, label: { zh: '岗位职责', en: 'Job brief' } },
+        { key: 'heavy', type: 'select', label: { zh: '内存重任务', en: 'Memory-heavy' },
+          options: [{ value: 'true', label: { zh: '是', en: 'Yes' } }, { value: 'false', label: { zh: '否', en: 'No' } }] },
+        { key: 'stallMinutes', type: 'text', optional: true, label: { zh: '停滞分钟', en: 'Stall minutes' } },
       ] },
     { key: 'repo', type: 'text', advanced: true, label: { zh: '交易日历所在目录', en: 'Repository holding the trading calendar' },
-      hint: { zh: '读取该目录下 .cache/trade_days_baostock.json；读不到时按周一至周五判断。', en: 'Reads .cache/trade_days_baostock.json under this directory; falls back to Monday-Friday when unreadable.' } },
+      hint: { zh: '读取该目录下 .cache/bars/_cal_trade.csv.gz（业务回测用的同一份日历，缺失时退回 .cache/trade_days_baostock.json）。读不到或落后超过 14 天时，按交易日触发的任务会停下来并报 calendarStale（不再静默按周一至周五放行）；恢复动作：跑一次 make_calendar.py。', en: 'Reads .cache/bars/_cal_trade.csv.gz under this directory — the same calendar the backtests use — falling back to .cache/trade_days_baostock.json. When it is missing or more than 14 days stale, trading-day jobs stop and report calendarStale instead of silently assuming Monday-Friday; recovery: run make_calendar.py once.' } },
   ],
   // A cron fire is a machine request; `row` names the admission-table row that admits it.
   scope: () => ({ listened: true, observed: false, row: 'cron' }),
@@ -163,11 +198,31 @@ export function nextFire(expr: string, from: Date): Date | null {
   return null
 }
 
+/** Every fire of `expr` in (`from`, `to`], oldest first; capped so a per-minute schedule cannot flood one pass. */
+export function slotsBetween(expr: string, from: Date, to: Date): Date[] {
+  const out: Date[] = []
+  let cursor = from.getTime()
+  for (let i = 0; i < 500; i += 1) {
+    const next = nextFire(expr, new Date(cursor))
+    if (!next || next.getTime() > to.getTime()) break
+    out.push(next)
+    cursor = next.getTime()
+  }
+  return out
+}
+
 /** Wall-clock date (YYYY-MM-DD) of an instant in Asia/Shanghai. */
 export function localDate(at: Date): string {
   const d = new Date(at.getTime() + OFFSET)
   const p = (n: number) => String(n).padStart(2, '0')
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`
+}
+
+/** Wall-clock `YYYY-MM-DD HH:MM` of an instant in Asia/Shanghai, for messages. */
+function localStamp(at: Date): string {
+  const d = new Date(at.getTime() + OFFSET)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`
 }
 
 /** True when `day` is a trading day: the calendar wins when it knows the date, otherwise Monday-Friday. */
@@ -179,20 +234,52 @@ export function tradeDay(calendar: Record<string, boolean>, day: string): boolea
   return weekday >= 1 && weekday <= 5
 }
 
-async function isTradeDay(repo: string, day: string): Promise<boolean> {
-  if (!repo) return tradeDay({}, day)
-  try {
-    const raw = await readFile(join(repo, '.cache', 'trade_days_baostock.json'), 'utf8')
-    const parsed: unknown = JSON.parse(raw)
-    const calendar = parsed && typeof parsed === 'object' ? parsed as Record<string, boolean> : {}
-    return tradeDay(calendar, day)
-  } catch {
-    return tradeDay({}, day)
+interface Calendar { trading(day: string): boolean; problem?: string }
+
+/**
+ * The trading calendar, plus whether it can be trusted.
+ *
+ * An unreadable or stale calendar is a *problem*, not a fallback: the old code quietly assumed Monday-Friday, which filed
+ * 17 trading days as holidays once. A trading-day job now reports `calendarStale` and waits instead.
+ */
+export async function calendarFor(repo: string, now = new Date()): Promise<Calendar> {
+  if (!repo) return { trading: day => tradeDay({}, day), problem: 'config.repo 为空' }
+  const table = await readCalendar(repo)
+  const names = Object.keys(table).filter(day => /^\d{4}-\d{2}-\d{2}$/.test(day)).sort()
+  const newest = names.at(-1)
+  const floor = localDate(new Date(now.getTime() - CALENDAR_MAX_AGE_DAYS * 86_400_000))
+  if (newest === undefined || newest < floor) {
+    return { trading: day => tradeDay(table, day), problem: `日历最新只到 ${newest ?? '（空）'}，落后超过 ${CALENDAR_MAX_AGE_DAYS} 天（恢复：跑一次 make_calendar.py）` }
   }
+  // Inside the calendar the business data decides; past its horizon (today's bar arrives with tonight's job) the
+  // weekday rule is the best available guess, and it never contradicts a known date.
+  return { trading: day => (day > newest ? tradeDay({}, day) : table[day] === true) }
 }
 
-function renderText(job: CronJob, day: string): string {
-  return `【${job.title || job.job}】${day} 定时任务到点，请处理。job=${job.job}`
+/**
+ * The trading days the business itself uses: `.cache/bars/_cal_trade.csv.gz` (written by make_calendar.py, the input of
+ * build_stock_panel.py) with the older `trade_days_baostock.json` table as a fallback. Reading the calendar the backtests
+ * read is the point — a calendar nobody refreshes must not look authoritative just because it parses.
+ */
+async function readCalendar(repo: string): Promise<Record<string, boolean>> {
+  try {
+    const text = gunzipSync(await readFile(join(repo, '.cache', 'bars', '_cal_trade.csv.gz'))).toString('utf8')
+    const table: Record<string, boolean> = {}
+    for (const line of text.split(/\r?\n/).slice(1)) {
+      const day = line.split(',')[0]?.trim().replace(/^\uFEFF/, '')
+      if (day !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(day)) table[day] = true
+    }
+    if (Object.keys(table).length > 0) return table
+  } catch { /* fall through to the json table */ }
+  try {
+    const parsed: unknown = JSON.parse(await readFile(join(repo, '.cache', 'trade_days_baostock.json'), 'utf8'))
+    return parsed !== null && typeof parsed === 'object' ? parsed as Record<string, boolean> : {}
+  } catch { return {} }
+}
+
+function renderText(job: CronJob, day: string, slot: string): string {
+  const brief = job.brief ? `\n岗位职责与产物：${job.brief}` : ''
+  return `【${job.title || job.job}】${day} 定时任务到点，请处理。job=${job.job} slot=${slot}${brief}`
 }
 
 function renderLoopText(job: CronJob, day: string, round: number): string {
@@ -201,7 +288,8 @@ function renderLoopText(job: CronJob, day: string, round: number): string {
   const idle = products
     ? `本轮若没有让产物内容产生真实增量（${products} 去时间戳后与上轮相同），orchestrator_report 必须带 no_new_work:true，并在 summary 里写出具体的产物路径（如 ${products}）与比对结果，宿主据此结束本窗口；只写一句「无新工作」不带路径会被判失败。`
     : '本轮若没有产生真实增量，orchestrator_report 必须带 no_new_work:true，并在 summary 里写出具体的产物路径与比对结果，宿主据此结束本窗口；只写一句「无新工作」不带路径会被判失败。'
-  return `【${job.title || job.job}】${day} 第 ${round} 轮，窗口内循环请处理。job=${job.job} round=${round}
+  const brief = job.brief ? `\n岗位职责与产物：${job.brief}` : ''
+  return `【${job.title || job.job}】${day} 第 ${round} 轮，窗口内循环请处理。job=${job.job} round=${round}${brief}
 动手前先把计划写到 outputs/plans/<ticketId>.json（ticket/round/why_now/plan[{step,class}]/expected_output/eta_minutes），class 取 read/own-output/data-refresh/script-edit/policy-edit/delete/external-write/caliber 之一；caliber 只指「切换生产主口径」这一件事，复核/校验/断言/对比口径一律算 read 或 own-output，标成 caliber 会让整票被宿主判失败；同时在 outputs/state/<ruleId>.json 维护状态板（standing objective / facts 带日期与证据 / open threads / ruled out / last round）。先写计划再动手，转向要在报告里说明理由。
 ${idle}`
 }
@@ -290,6 +378,11 @@ function lastRoundState(ctx: SourceContext, job: string, day: string, last: numb
   return ticket?.assignments[ticket.assignments.length - 1]?.report?.state
 }
 
+/** Whether a fired slot already has a decision: the assessor answered instead of silently dropping the request. */
+function decided(ctx: SourceContext, thread: string): boolean {
+  return ctx.decisions.byThread(thread).length > 0
+}
+
 /**
  * A key whose value changes on every run without saying anything about the work: timestamps (`built_at`, `generated_at`, `at`, `ts`)
  * and durations (`seconds`, `elapsed_ms`). A duration left in the fingerprint makes a product that reran to the same numbers look
@@ -310,16 +403,55 @@ export function stampFree(value: unknown): unknown {
   return value
 }
 
+const declared = (job: CronJob) => (job.products ?? '').split(/[,;\n]/).map(path => path.trim()).filter(path => path.length > 0)
+
+/** One fingerprint plus the host's verdict on whether the slot that started from it added anything. */
+type ProductRecord = { fingerprint: string; judged?: 'idle' | 'progress' }
+
+/** Expands a declared product path: a literal path stays itself, a `*` in the file name lists the matching directory. */
+async function expandProduct(repo: string, path: string): Promise<string[]> {
+  if (!path.includes('*')) return [path]
+  const cut = path.lastIndexOf('/')
+  const dir = cut < 0 ? '' : path.slice(0, cut)
+  const pattern = path.slice(cut + 1)
+  const regex = new RegExp(`^${pattern.split('*').map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`)
+  try {
+    const names = await readdir(join(repo, dir))
+    return names.filter(name => regex.test(name)).sort().map(name => (dir ? `${dir}/${name}` : name))
+  } catch {
+    return []
+  }
+}
+
+/** Declared products that resolve to no file at all: a job built on a renamed output would otherwise look idle forever. */
+export async function missingProducts(repo: string, job: CronJob): Promise<string[]> {
+  const missing: string[] = []
+  for (const path of declared(job)) {
+    const found = await expandProduct(repo, path)
+    if (!found.length) { missing.push(path); continue }
+    for (const one of found) {
+      try { await readFile(join(repo, one)) } catch { missing.push(path) }
+    }
+  }
+  return missing
+}
+
 /**
  * Content fingerprint of a job's declared products, or undefined when none is declared. JSON products are compared with
  * their timestamp keys removed, so a rebuild that found nothing new keeps the same fingerprint; any other file is hashed
- * as bytes, and a missing one contributes a fixed marker rather than dropping out of the comparison.
+ * as bytes, and a missing one contributes a fixed marker rather than dropping out of the comparison. A `*` path hashes the
+ * sorted list of matching file names, so a dated report changes the fingerprint exactly when a new file appears.
  */
 export async function productsFingerprint(repo: string, job: CronJob): Promise<string | undefined> {
-  const paths = (job.products ?? '').split(/[,;\n]/).map(path => path.trim()).filter(path => path.length > 0)
+  const paths = declared(job)
   if (!paths.length) return undefined
   const hash = createHash('sha256')
   for (const path of paths) {
+    if (path.includes('*')) {
+      const found = await expandProduct(repo, path)
+      hash.update(`${path}\u0000list\u0000${found.join('|')}\u0000`)
+      continue
+    }
     let text: string | undefined
     try { text = await readFile(join(repo, path), 'utf8') } catch { text = undefined }
     if (text === undefined) { hash.update(`${path}\u0000missing\u0000`); continue }
@@ -333,23 +465,28 @@ export async function productsFingerprint(repo: string, job: CronJob): Promise<s
 }
 
 /**
- * The host's own verdict on whether the last completed round added anything, read from the products rather than from what
- * the worker chose to report: a worker that finished cleanly but found nothing new cannot keep the window asking for it.
- * A round records the fingerprint it starts from as it opens, so the products are hashed once per round and the verdict is
- * settled the first time the round is seen finished. `idle` stays false while the job declares no products.
+ * Whether a finished slot added anything, read from the products rather than from what the worker chose to report: a
+ * worker that finished cleanly but found nothing new must not keep the window asking for it. The baseline is recorded
+ * before the slot opens, so the verdict is settled the first time the slot is seen finished.
  */
-export async function productsIdle(ctx: SourceContext, repo: string, job: CronJob, day: string, last: number): Promise<boolean> {
-  if (!job.products?.trim()) return false
-  // Only a round that finished cleanly is judged here: a failed or blocked round is handled by `failureStreak`, and an
-  // ignored or unavailable one never dispatched anything, so its products say nothing about the job.
-  if (lastRoundState(ctx, job.job, day, last) !== 'ready') return false
-  const record = ctx.state.get(KV.cron.product(job.job, day, last))
-  if (record?.judged !== undefined) return record.judged === 'idle'
+export async function productVerdict(ctx: SourceContext, repo: string, job: CronJob, baseline: ProductRecord | undefined, set: (record: ProductRecord) => void): Promise<'idle' | 'progress' | undefined> {
+  if (!declared(job).length) return undefined
+  const record = baseline
+  if (record?.judged !== undefined) return record.judged
+  if (record === undefined) return undefined
+  if ((await missingProducts(repo, job)).length > 0) return undefined
   const current = await productsFingerprint(repo, job)
-  if (current === undefined || record === undefined) return false
-  const idle = current === record.fingerprint
-  ctx.state.set(KV.cron.product(job.job, day, last), { fingerprint: record.fingerprint, judged: idle ? 'idle' : 'progress' })
-  return idle
+  if (current === undefined) return undefined
+  const judged = current === record.fingerprint ? 'idle' : 'progress'
+  set({ fingerprint: record.fingerprint, judged })
+  return judged
+}
+
+/** Back-compat wrapper over `productVerdict` for the loop path. */
+export async function productsIdle(ctx: SourceContext, repo: string, job: CronJob, day: string, last: number): Promise<boolean> {
+  if (lastRoundState(ctx, job.job, day, last) !== 'ready') return false
+  const family = KV.cron.product(job.job, day, last)
+  return await productVerdict(ctx, repo, job, ctx.state.get(family), record => ctx.state.set(family, record)) === 'idle'
 }
 
 /**
@@ -422,15 +559,54 @@ export function loopDay(window: { start: string }, at: Date): string {
   return localDate(shifted)
 }
 
-/** One loop decision: stop overrunning tickets past the hard stop, otherwise open the next round once the previous finished. */
+/** One alarm per (job, slot) or (job, day, round): a gate that keeps re-reporting the same condition hides the next one. */
+function once(ctx: SourceContext, what: string, job: string, slot: string): boolean {
+  const family = KV.cron.mark(what, job, slot)
+  if (ctx.state.get(family) !== undefined) return false
+  ctx.state.set(family, 'warned')
+  return true
+}
+
+/** Counts consecutive idle days for a job; true when the silence has lasted long enough to be an error. */
+function noteIdle(ctx: SourceContext, job: string, day: string): boolean {
+  const family = KV.cron.idle(job)
+  const previous = ctx.state.get(family)
+  const days = previous === undefined ? 1 : previous.day === day ? Math.max(previous.days, 1) : previous.days + 1
+  ctx.state.set(family, { day, days })
+  return days >= IDLE_ESCALATE_DAYS
+}
+
+function noteProgress(ctx: SourceContext, job: string): void {
+  const family = KV.cron.idle(job)
+  const previous = ctx.state.get(family)
+  if (previous !== undefined && previous.days !== 0) ctx.state.set(family, { day: '', days: 0 })
+}
+
+/** A live ticket whose owner stopped touching it: stopped so the slot can be retried instead of hanging all night. */
+function stalled(ctx: SourceContext, job: CronJob, at: Date): string[] {
+  const limit = job.stallMinutes * 60_000
+  return openFor(ctx, job.job).filter(id => {
+    if (concluded(ctx, id)) return false
+    const ticket = ctx.tickets.get(id)
+    if (!ticket) return false
+    const touched = Date.parse(ticket.updatedAt)
+    return Number.isFinite(touched) && at.getTime() - touched > limit
+  })
+}
+
+/** One loop decision: stop stalled or overrunning tickets, then open the next round once the previous finished. */
 export async function loopStep(ctx: SourceContext, repo: string, job: CronJob, at: Date): Promise<void> {
   const window = job.window
   if (!window || !job.loop) return
   const day = loopDay(window, at)
-  if (job.onlyTradingDays && !await isTradeDay(repo, day)) return
+  const calendar = job.onlyTradingDays ? await calendarFor(repo, at) : undefined
+  if (calendar?.problem) {
+    if (once(ctx, 'calendar', job.job, day)) ctx.report(SOURCE, health('error', 'calendarStale', { job: job.job, day, detail: calendar.problem }))
+    return
+  }
+  if (calendar && !calendar.trading(day)) return
   const now = wallMinutes(at)
   const open = openFor(ctx, job.job)
-  const live = open.filter(id => !concluded(ctx, id))
   // The hard stop sits after the window's end, so it is checked before the window gate: anything still running at
   // 18:40 is overrun and must be ended rather than silently left behind.
   if (now >= minutesOf(window.hardStop) && now < minutesOf(window.start)) {
@@ -439,17 +615,47 @@ export async function loopStep(ctx: SourceContext, repo: string, job: CronJob, a
     return
   }
   if (!loopActive(window, at)) return
+  // A ticket its worker stopped touching is not "still running": stopping it is what lets the window retry instead of
+  // waiting for a session that is gone (the executor-side stall check lived in a setting nothing read).
+  const dead = stalled(ctx, job, at)
+  for (const id of dead) ctx.tickets.stop(id, 'stalled')
+  if (dead.length > 0 && once(ctx, 'stalled', job.job, day)) {
+    ctx.report(SOURCE, health('error', 'stalled', { job: job.job, day, count: String(dead.length), minutes: String(job.stallMinutes) }))
+  }
+  const live = open.filter(id => !concluded(ctx, id) && !dead.includes(id))
   if (live.length > 0) return
   // A memory-bound job does not start while another one is still running: measured 9.0-9.1 GB per combo shard on this
   // machine, so two at once swap. The guard reads the other jobs' open tickets, so it needs no extra state.
   if (job.heavy === true && heavyBusy(ctx, job.job)) return
-  const last = ctx.state.get(KV.cron.round(job.job, day)) ?? 0
+  let last = ctx.state.get(KV.cron.round(job.job, day)) ?? 0
+  // The round ledger must agree with the trigger ledger: a round the trigger ledger does not hold was never delivered
+  // (a crash between receive and the ledger write), so the cursor goes back instead of silently skipping that round.
+  if (last > 0 && ctx.triggers.get(key('loop', job.job, day, String(last))) === undefined) {
+    ctx.state.set(KV.cron.round(job.job, day), last - 1)
+    if (once(ctx, 'roundGap', job.job, `${day}#${last}`)) ctx.report(SOURCE, health('ready', 'roundGap', { job: job.job, day, round: String(last) }))
+    last -= 1
+  }
+  lastRoundAlarm(ctx, job, day, last, at)
   // A round's trigger reaches a ticket about a minute later; without this the next round fires before that verdict exists.
   if (last > 0 && roundPending(ctx, job.job, day, last)) return
   if (last > 0 && lastRoundIdle(ctx, job.job, day, last)) return
   // The host's own verdict, from the products themselves: a round that finished cleanly but wrote nothing new ends the
   // window just as an explicit `no_new_work` does, so repetition does not depend on a worker remembering to say so.
-  if (last > 0 && (await productsIdle(ctx, repo, job, day, last))) return
+  if (last > 0 && lastRoundState(ctx, job.job, day, last) === 'ready') {
+    const family = KV.cron.product(job.job, day, last)
+    const verdict = await productVerdict(ctx, repo, job, ctx.state.get(family), record => ctx.state.set(family, record))
+    if (verdict === 'idle') {
+      const escalate = noteIdle(ctx, job.job, day)
+      const code = escalate ? 'noProduct' : 'productsIdle'
+      if (once(ctx, 'idle', job.job, day)) ctx.report(SOURCE, health(escalate ? 'error' : 'ready', code, { job: job.job, day, detail: `${declared(job).join(', ')} 与上一轮相同` }))
+      return
+    }
+    if (verdict === 'progress') noteProgress(ctx, job.job)
+  }
+  const missing = await missingProducts(repo, job)
+  if (missing.length > 0 && once(ctx, 'missing', job.job, day)) {
+    ctx.report(SOURCE, health('error', 'productMissing', { job: job.job, day, detail: missing.join(', ') }))
+  }
   if (last > 0 && failureStreak(ctx, job.job, day, last) >= 2) return
   const backoff = ignoreBackoff(ctx, job.job, day, last)
   if (backoff !== undefined && at.getTime() - new Date(backoff.since).getTime() < backoff.wait) return
@@ -464,34 +670,129 @@ export async function loopStep(ctx: SourceContext, repo: string, job: CronJob, a
   await fire(ctx, repo, job, at, round)
 }
 
-export async function fire(ctx: SourceContext, repo: string, job: CronJob, at: Date, round = 0): Promise<void> {
-  // A loop round opened before midnight keeps the evening's date as its key even when it fires after midnight.
-  const day = job.loop && job.window ? loopDay(job.window, at) : localDate(at)
-  if (job.onlyTradingDays && !await isTradeDay(repo, day)) {
-    ctx.report(SOURCE, health('ready', 'skipHoliday', { day }))
+/** Reports a round that fired but never got a decision: a silent assessor looks exactly like work in progress. */
+function lastRoundAlarm(ctx: SourceContext, job: CronJob, day: string, last: number, at: Date): void {
+  if (last <= 0) return
+  const trigger = ctx.triggers.get(key('loop', job.job, day, String(last)))
+  if (!trigger) return
+  if (ctx.decisions.byThread(`${SOURCE}:${job.job}:${day}:${last}`).length > 0) return
+  if (at.getTime() - Date.parse(trigger.at) < DECISION_WAIT_MS) return
+  if (!once(ctx, 'decision', job.job, `${day}#${last}`)) return
+  ctx.report(SOURCE, health('error', 'noDecision', { job: job.job, day, slot: `${day} round ${last}` }))
+}
+
+/**
+ * Whether a plain job's slot is still deliverable: within the catch-up window, not a holiday, and backed by a calendar
+ * that can be trusted. Undefined means the slot is settled in one way or another.
+ */
+async function slotReady(ctx: SourceContext, repo: string, job: CronJob, slot: Date): Promise<boolean> {
+  const day = localDate(slot)
+  if (!job.onlyTradingDays) return true
+  const calendar = await calendarFor(repo, slot)
+  if (calendar.problem) {
+    if (once(ctx, 'calendar', job.job, day)) ctx.report(SOURCE, health('error', 'calendarStale', { job: job.job, day, detail: calendar.problem }))
+    return false
+  }
+  if (calendar.trading(day)) return true
+  ctx.report(SOURCE, health('ready', 'skipHoliday', { day }))
+  return false
+}
+
+/**
+ * One plain job's reconciliation: the slots since the settled cursor, of which only the newest is delivered and the older
+ * ones are counted as missed. Bounded catch-up — a machine that was off for two days does not wake up to a thundering herd.
+ */
+export async function reconcile(ctx: SourceContext, repo: string, job: CronJob, at: Date): Promise<void> {
+  if (job.loop) return
+  if (nextFire(job.cron, at) === null && slotsBetween(job.cron, new Date(at.getTime() - CATCHUP_MS), at).length === 0) {
+    ctx.report(SOURCE, health('error', 'badCron', { cron: job.cron }))
     return
   }
-  const loop = job.loop && job.window !== undefined
-  const id = loop ? key('loop', job.job, day, String(round)) : key('cron', job.job, day)
-  const thread = loop ? `${job.job}:${day}:${round}` : `${job.job}:${day}`
-  if (loop ? ctx.triggers.get(id) !== undefined : ctx.state.get(KV.cron.fired(job.job, day))) {
-    ctx.report(SOURCE, health('ready', 'dup', { day }))
+  const cursor = ctx.state.get(KV.cron.slot(job.job))
+  const settled = cursor ? Date.parse(cursor) : at.getTime() - CATCHUP_MS
+  const slots = slotsBetween(job.cron, new Date(settled), at)
+  if (!slots.length) return
+  const slot = slots[slots.length - 1]!
+  const missed = slots.length - 1
+  const iso = slot.toISOString()
+  if (missed > 0 && once(ctx, 'missed', job.job, iso)) {
+    ctx.report(SOURCE, health('ready', 'missedSlots', { job: job.job, count: String(missed), slot: localStamp(slot) }))
+  }
+  // The trigger ledger is the truth: a stored trigger whose cursor write was lost must not be delivered twice.
+  if (ctx.triggers.get(key('cron', job.job, iso)) !== undefined) {
+    ctx.state.set(KV.cron.slot(job.job), iso)
+    ctx.report(SOURCE, health('ready', 'dup', { day: localDate(slot) }))
+    await inspectSlot(ctx, repo, job, at)
     return
   }
-  // Write the cursor after receive so a crash mid-fire re-delivers rather than drops the work (at-least-once), and only when
-  // the Engine actually stored the Trigger: a 'duplicate' or 'filtered' result must not burn the day's slot.
-  const result = await ctx.receive({ id, source: SOURCE, threads: [{ source: SOURCE, id: thread }],
-    actor: { source: SOURCE, id: '' }, human: false, at: at.toISOString(),
-    text: loop ? renderLoopText(job, day, round) : renderText(job, day),
-    addressed: 'direct', meta: loop ? { job: job.job, day, cron: job.cron, round } : { job: job.job, day, cron: job.cron } })
-  if (result !== 'stored') {
-    ctx.report(SOURCE, health('ready', 'dup', { day }))
+  // A slot nobody can deliver any more is recorded rather than retried forever.
+  if (at.getTime() - slot.getTime() > CATCHUP_MS) {
+    ctx.state.set(KV.cron.slot(job.job), iso)
+    ctx.report(SOURCE, health('error', 'fireDropped', { job: job.job, slot: iso }))
     return
   }
-  ctx.threads.describe(`${SOURCE}:${thread}`, { label: job.title || job.job })
-  if (loop) ctx.state.set(KV.cron.round(job.job, day), round)
-  else ctx.state.set(KV.cron.fired(job.job, day), true)
-  ctx.report(SOURCE, { state: 'ready', detail: loop ? `fired ${job.job} ${day} round ${round}` : `fired ${job.job} ${day}`, at: at.toISOString() })
+  if (!await slotReady(ctx, repo, job, slot)) return
+  const retryFamily = KV.cron.retry(job.job, iso)
+  const retry = ctx.state.get(retryFamily)
+  if (retry !== undefined && Date.parse(retry.nextAt) > at.getTime()) return
+  const baselineFamily = KV.cron.slotProduct(job.job, iso)
+  if (ctx.state.get(baselineFamily) === undefined && declared(job).length > 0) {
+    const baseline = await productsFingerprint(repo, job)
+    if (baseline !== undefined) ctx.state.set(baselineFamily, { fingerprint: baseline })
+  }
+  try {
+    await fire(ctx, repo, job, at, 0, slot)
+  } catch (error) {
+    // A transient failure keeps the slot open and backs off: 1, 2, 4, 8, then 15 minutes, never silently dropping it.
+    const count = (retry?.count ?? 0) + 1
+    const wait = Math.min(RETRY_BASE_MS * 2 ** (count - 1), RETRY_MAX_MS)
+    ctx.state.set(retryFamily, { count, nextAt: new Date(at.getTime() + wait).toISOString() })
+    ctx.report(SOURCE, health('error', 'fireFailed', { job: job.job, slot: localStamp(slot), count: String(count), detail: String(error) }))
+    return
+  }
+  const stored = ctx.triggers.get(key('cron', job.job, iso)) !== undefined
+  if (!stored) return
+  ctx.state.set(KV.cron.slot(job.job), iso)
+  await inspectSlot(ctx, repo, job, at)
+}
+
+/**
+ * The host's own verdict on an already-settled plain slot: a fired slot with no decision is an assessor failure, and a
+ * ticket that finished cleanly without changing its products is an idle slot. Both are reported, never silent.
+ */
+export async function inspectSlot(ctx: SourceContext, repo: string, job: CronJob, at: Date): Promise<void> {
+  const cursor = ctx.state.get(KV.cron.slot(job.job))
+  if (!cursor) return
+  const iso = cursor
+  const thread = `${SOURCE}:${job.job}:${iso}`
+  const trigger = ctx.triggers.get(key('cron', job.job, iso))
+  if (trigger === undefined) return
+  if (!decided(ctx, thread)) {
+    if (at.getTime() - Date.parse(trigger.at) >= DECISION_WAIT_MS && once(ctx, 'decision', job.job, iso)) {
+      ctx.report(SOURCE, health('error', 'noDecision', { job: job.job, slot: localStamp(new Date(iso)), day: localDate(new Date(iso)) }))
+    }
+    return
+  }
+  const decisions = ctx.decisions.byThread(thread)
+  const ticketId = decisions[decisions.length - 1]?.ticketId
+  if (ticketId === undefined) return
+  const ticket = ctx.tickets.get(ticketId)
+  const report = ticket?.assignments[ticket.assignments.length - 1]?.report
+  if (report?.state !== 'ready') return
+  // A slot that finished without its declared products existing at all is an error, not "nothing to compare yet": the
+  // path was renamed or the worker wrote somewhere else, and the next night would look exactly the same.
+  const missing = await missingProducts(repo, job)
+  if (missing.length > 0) {
+    if (once(ctx, 'missing', job.job, iso)) ctx.report(SOURCE, health('error', 'productMissing', { job: job.job, day: localDate(new Date(iso)), detail: missing.join(', ') }))
+    return
+  }
+  const family = KV.cron.slotProduct(job.job, iso)
+  const verdict = await productVerdict(ctx, repo, job, ctx.state.get(family), record => ctx.state.set(family, record))
+  if (verdict === 'progress') noteProgress(ctx, job.job)
+  if (verdict !== 'idle') return
+  const escalate = noteIdle(ctx, job.job, localDate(new Date(iso)))
+  if (!once(ctx, 'idle', job.job, iso)) return
+  ctx.report(SOURCE, health(escalate ? 'error' : 'ready', escalate ? 'noProduct' : 'productsIdle', { job: job.job, day: localDate(new Date(iso)), slot: localStamp(new Date(iso)), detail: declared(job).join(', ') }))
 }
 
 /** Earliest upcoming fire across the configured jobs; a job whose expression is unusable never becomes due. */
@@ -507,66 +808,85 @@ export function nextDue(config: CronConfig, from: Date): { at: Date; jobs: CronJ
   return { at, jobs }
 }
 
-/** Longest single wait; setTimeout overflows above 2^31-1 ms, so long gaps are re-checked hourly. */
-const MAX_PAUSE_MS = 3_600_000
-
-const LOOP_TICK_MS = 15_000
-
-/** Cron fires; only jobs without a loop window take this path. */
-async function watchCron(ctx: SourceContext, signal: AbortSignal): Promise<void> {
-  while (!signal.aborted) {
-    const config = ctx.config<CronConfig>(SOURCE)
-    if (!config) { await pause(60_000, signal); continue }
-    const now = new Date()
-    const plain = { repo: config.repo, jobs: config.jobs.filter(job => !job.loop) }
-    const bad = plain.jobs.filter(job => nextFire(job.cron, now) === null)
-    const due = nextDue(plain, now)
-    if (!due) {
-      if (bad.length) ctx.report(SOURCE, health('error', 'badCron', { cron: bad.map(job => job.cron).join(', ') }))
-      await pause(60_000, signal)
-      continue
+/**
+ * Delivers one work request. The trigger id is the slot identity, so a re-delivery after a crash is refused by the Engine
+ * (`duplicate`) instead of opening a second ticket; the cursor is written only after the Engine actually stored it.
+ */
+export async function fire(ctx: SourceContext, repo: string, job: CronJob, at: Date, round = 0, slot?: Date): Promise<void> {
+  // A loop round opened before midnight keeps the evening's date as its key even when it fires after midnight.
+  const loop = job.loop && job.window !== undefined
+  const moment = slot ?? at
+  const day = loop && job.window ? loopDay(job.window, at) : localDate(moment)
+  if (job.onlyTradingDays) {
+    const calendar = await calendarFor(repo, moment)
+    if (calendar.problem) {
+      ctx.report(SOURCE, health('error', 'calendarStale', { job: job.job, day, detail: calendar.problem }))
+      throw new Error(`calendarStale: ${calendar.problem}`)
     }
-    if (bad.length) ctx.report(SOURCE, health('error', 'badCron', { cron: bad.map(job => job.cron).join(', ') }))
-    await pause(Math.min(MAX_PAUSE_MS, Math.max(0, due.at.getTime() - Date.now())), signal)
-    if (signal.aborted) return
-    if (due.at.getTime() > Date.now()) continue
-    // A capped pause wakes before the slot: recompute instead of firing early, or a long gap burns the day's slot.
-    for (const job of due.jobs) {
-      try { await fire(ctx, config.repo, job, due.at) } catch (error) {
-        // A failed fire must not end the loop, or one transient error would silence the whole schedule.
-        ctx.report(SOURCE, { state: 'error', detail: `fire ${job.job} failed: ${String(error)}` })
-      }
-      if (signal.aborted) return
+    if (!calendar.trading(day)) {
+      ctx.report(SOURCE, health('ready', 'skipHoliday', { day }))
+      return
     }
   }
+  const id = loop ? key('loop', job.job, day, String(round)) : key('cron', job.job, moment.toISOString())
+  const thread = loop ? `${job.job}:${day}:${round}` : `${job.job}:${moment.toISOString()}`
+  if (ctx.triggers.get(id) !== undefined) {
+    ctx.report(SOURCE, health('ready', 'dup', { day }))
+    return
+  }
+  // Write the cursor after receive so a crash mid-fire re-delivers rather than drops the work (at-least-once), and only when
+  // the Engine actually stored the Trigger: a 'filtered' result must not burn the slot.
+  const result = await ctx.receive({ id, source: SOURCE, threads: [{ source: SOURCE, id: thread }],
+    actor: { source: SOURCE, id: '' }, human: false, at: at.toISOString(),
+    text: loop ? renderLoopText(job, day, round) : renderText(job, day, moment.toISOString()),
+    addressed: 'direct',
+    meta: loop ? { job: job.job, day, cron: job.cron, round } : { job: job.job, day, cron: job.cron, slot: moment.toISOString() } })
+  if (result === 'duplicate') {
+    ctx.report(SOURCE, health('ready', 'dup', { day }))
+    if (!loop) ctx.state.set(KV.cron.slot(job.job), moment.toISOString())
+    return
+  }
+  if (result !== 'stored') {
+    ctx.report(SOURCE, { state: 'ready', detail: `filtered ${job.job} ${localStamp(moment)}` })
+    throw new Error(`filtered: ${job.job} ${moment.toISOString()}`)
+  }
+  ctx.threads.describe(`${SOURCE}:${thread}`, { label: job.title || job.job })
+  if (loop) ctx.state.set(KV.cron.round(job.job, day), round)
+  else ctx.state.set(KV.cron.slot(job.job), moment.toISOString())
+  ctx.report(SOURCE, { state: 'ready', detail: loop ? `fired ${job.job} ${day} round ${round}` : `fired ${job.job} ${localStamp(moment)}`, at: at.toISOString() })
 }
 
-/** Loop jobs: every tick decides whether to open the next round or stop an overrunning ticket at the hard stop. */
-async function watchLoops(ctx: SourceContext, signal: AbortSignal): Promise<void> {
-  while (!signal.aborted) {
-    const config = ctx.config<CronConfig>(SOURCE)
-    if (config) {
-      const now = new Date()
-      for (const job of config.jobs) {
-        if (!job.loop) continue
-        try { await loopStep(ctx, config.repo, job, now) } catch (error) {
-          ctx.report(SOURCE, { state: 'error', detail: `loop ${job.job} failed: ${String(error)}` })
-        }
-        if (signal.aborted) return
-      }
+/** One pass over every configured job: plain jobs reconcile their slots, loop jobs decide whether to open the next round. */
+export async function tick(ctx: SourceContext, config: CronConfig, at: Date): Promise<void> {
+  for (const job of config.jobs) {
+    try {
+      if (job.loop) await loopStep(ctx, config.repo, job, at)
+      else { await reconcile(ctx, config.repo, job, at); await inspectSlot(ctx, config.repo, job, at) }
+    } catch (error) {
+      // One job's failure must not silence the rest of the schedule.
+      ctx.report(SOURCE, { state: 'error', detail: `${job.job}: ${String(error)}` })
     }
-    await pause(LOOP_TICK_MS, signal)
   }
+  const names = config.jobs.map(job => job.job).join(', ')
+  const bad = config.jobs.filter(job => nextFire(job.cron, at) === null)
+  if (bad.length > 0) ctx.report(SOURCE, health('error', 'badCron', { cron: bad.map(job => job.cron).join(', ') }))
+  else if (ctx.state.get(KV.cron.plan) !== names) ctx.state.set(KV.cron.plan, names)
 }
 
 export async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   await ctx.ready
   if (!ctx.configured()) { ctx.report(SOURCE, health('paused', 'setupPending')); return }
   const starting = ctx.config<CronConfig>(SOURCE)
-  if (!starting) { ctx.report(SOURCE, health('paused', 'sourceOff')); await pause(60_000, signal) }
+  if (!starting) { ctx.report(SOURCE, health('paused', 'sourceOff')); await pause(TICK_MS, signal) }
   else {
     const due = nextDue(starting, new Date())
     ctx.report(SOURCE, { state: 'ready', detail: due ? `next ${due.jobs.map(job => job.job).join(', ')} ${due.at.toISOString()}` : 'no job scheduled', at: new Date().toISOString() })
   }
-  await Promise.all([watchCron(ctx, signal), watchLoops(ctx, signal)])
+  while (!signal.aborted) {
+    const config = ctx.config<CronConfig>(SOURCE)
+    if (!config) ctx.report(SOURCE, health('paused', 'sourceOff'))
+    else await tick(ctx, config, new Date())
+    if (signal.aborted) return
+    await pause(TICK_MS, signal)
+  }
 }

@@ -831,6 +831,16 @@ const TEXT = {
   'healthCode.skipHoliday': ['非交易日（{day}），无需处理', HEALTH_TEXT.skipHoliday],
   'healthCode.dup': ['{day} 已触发过', HEALTH_TEXT.dup],
   'healthCode.badCron': ['不可用的 cron 表达式：{cron}', HEALTH_TEXT.badCron],
+  'healthCode.missedSlots': ['{job}：跳过 {count} 个更早的槽位，补跑最近的 {slot}', HEALTH_TEXT.missedSlots],
+  'healthCode.fireFailed': ['{job}：{slot} 投递失败 {count} 次（{detail}），按退避重试中', HEALTH_TEXT.fireFailed],
+  'healthCode.fireDropped': ['{job}：{slot} 超过补跑窗口，已放弃并记账', HEALTH_TEXT.fireDropped],
+  'healthCode.noDecision': ['{job}：{slot} 已触发但 20 分钟内没有决策，检查评估器', HEALTH_TEXT.noDecision],
+  'healthCode.productsIdle': ['{job}：{day} 跑完了但 {detail} 没有变化，本窗口停止追问', HEALTH_TEXT.productsIdle],
+  'healthCode.noProduct': ['{job}：{day} 连续两天没有新产物（{detail}），检查消费端或岗位', HEALTH_TEXT.noProduct],
+  'healthCode.productMissing': ['{job}：声明的产物不存在：{detail}', HEALTH_TEXT.productMissing],
+  'healthCode.calendarStale': ['{job}：交易日历无法判定 {day}（{detail}），跑一次 make_calendar.py', HEALTH_TEXT.calendarStale],
+  'healthCode.roundGap': ['{job}：{day} 第 {round} 轮的触发不存在，轮次游标已回退', HEALTH_TEXT.roundGap],
+  'healthCode.stalled': ['{job}：{count} 张票 {minutes} 分钟没动静，已停止，槽位将重试', HEALTH_TEXT.stalled],
 } as const satisfies Record<string, readonly [string, string]>
 export type DshSuperagentKey = keyof typeof TEXT
 const language = (index: 0 | 1) => Object.fromEntries(Object.entries(TEXT).map(([key, pair]) => [key, pair[index]])) as Record<DshSuperagentKey, string>
