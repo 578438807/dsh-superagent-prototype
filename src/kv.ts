@@ -53,11 +53,20 @@ export const KV = {
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.
    */
   /**
-   * Cron Source: whether a job already fired for a day (`fired`), the last loop round it opened (`round`), and per round the
-   * product fingerprint it started from plus the host's verdict on whether it then added anything (`product`).
+   * Cron Source: the last settled slot of a plain job (`slot`), its pending retry (`retry`) and the product baseline plus
+   * verdict of that slot (`slotProduct`); the last loop round it opened (`round`) and per round the fingerprint it started
+   * from plus the host's verdict (`product`); one-shot alarms (`mark`), consecutive idle days (`idle`) and the last
+   * reported job list (`plan`).
    */
-  cron: { fired: family<boolean, [job: string, day: string]>('cron-fired:'), round: family<number, [job: string, day: string]>('cron-round:'),
-    product: family<{ fingerprint: string; judged?: 'idle' | 'progress' }, [job: string, day: string, round: number]>('cron-product:') },
+  cron: { slot: family<string, [job: string]>('cron-slot:'),
+    retry: family<{ count: number; nextAt: string }, [job: string, slot: string]>('cron-retry:'),
+    slotProduct: family<{ fingerprint: string; judged?: 'idle' | 'progress' }, [job: string, slot: string]>('cron-slot-product:'),
+    round: family<number, [job: string, day: string]>('cron-round:'),
+    product: family<{ fingerprint: string; judged?: 'idle' | 'progress' }, [job: string, day: string, round: number]>('cron-product:'),
+    mark: family<string, [what: string, job: string, slot: string]>('cron-mark:'),
+    idle: family<{ day: string; days: number }, [job: string]>('cron-idle:'),
+    ignored: family<{ day: string; round: number; rounds: number }, [job: string]>('cron-ignored:'),
+    plan: record<string>('cron-plan') },
   /** Local Source: the content hash already seen for one task file, so an unchanged file is not re-ingested. */
   local: { seen: family<{ hash: string }, [file: string]>('local-seen:') },
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
