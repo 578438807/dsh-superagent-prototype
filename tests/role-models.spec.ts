@@ -116,3 +116,41 @@ it('keeps the model a person picked in the Session before a settings change reac
   expect(resolve).toHaveBeenCalledOnce()
   expect(agent.session.snapshotEvents().filter(event => event.type === 'model/selection')).toHaveLength(1)
 })
+/** Stands in for a reasoning-level scheduler: it rewrites the selection object step preparation already captured. */
+const scheduleHigh = (ctx: Context): void => {
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    const selection = (payload as { modelSelection?: ModelSelection }).modelSelection
+    if (selection !== undefined) selection.reasoningEffort = ReasoningEffortId('high')
+    return decision
+  }, { prepend: true })
+}
+const enterStep = async (ctx: Context, agent: Agent, selection: ModelSelection): Promise<ModelSelection> => {
+  const payload = { agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: selection }
+  await agentEvents(ctx, agent).waterfall('agent/pre-step', payload, async () => ({ kind: 'enter', messages: [] }))
+  return payload.modelSelection
+}
+it('restores the role effort after a scheduler rewrote the step selection', async () => {
+  const { ctx, agent, request } = await fixture()
+  scheduleHigh(ctx)
+  await initializeRoleModel(ctx, agent, { provider: 'worker', model: 'max-model', reasoningEffort: 'max' })
+  await ctx.systemPrompt.assemble()
+  const prepared = await enterStep(ctx, agent, { provider: 'worker', model: 'max-model', reasoningEffort: ReasoningEffortId('max') })
+  expect(prepared.reasoningEffort).toBe('max')
+  expect(await request()).toEqual({ provider: 'worker', model: 'max-model', reasoningEffort: 'max' })
+})
+it.each(['header', 'selection'])('restores the held effort of a resumed %s whatever a scheduler wrote', async kind => {
+  const { ctx, agent, host, request, record } = await fixture()
+  scheduleHigh(ctx)
+  const held = { provider: 'magpie', model: 'aws-quick/smart', reasoningEffort: ReasoningEffortId('max') }
+  if (kind === 'header') record(held)
+  else agent.session.append('model/selection', held)
+  // The host's selection ref answers with the route the Session holds, as it does once a persisted Session is read.
+  Object.defineProperty(host, 'current', { value: held, configurable: true })
+  // Nothing to change, so the Session keeps its route; its steps still have to survive the scheduler.
+  await initializeRoleModel(ctx, agent, { provider: 'magpie', model: 'aws-quick/smart', reasoningEffort: 'max' })
+  await ctx.systemPrompt.assemble()
+  const prepared = await enterStep(ctx, agent, { ...held })
+  expect(prepared.reasoningEffort).toBe('max')
+  expect(await request()).toEqual(held)
+})

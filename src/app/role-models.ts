@@ -28,6 +28,32 @@ const supersedesRoute = (events: readonly { type: string; data: unknown }[]): bo
   return !header?.parentSession && !header?.fork && selection === events[0]
 }
 /**
+ * Keeps the effort of the route the step prepared when another listener rewrote it. Step preparation captures one selection
+ * object and the loop refuses a request that leaves its route — an effort included ("agent/request proposed reasoning effort
+ * … after step preparation fixed …"). A scheduler such as `dsh-thinking-levels` writes that captured object in
+ * `agent/pre-step`, which is how a configured `max` silently became `high`. This answer runs after every earlier listener,
+ * so it restores the step's own effort; it touches nothing when the payload selection is not on the route given.
+ */
+function guardStepEffort(agent: Agent, route: () => ModelSelection | undefined): () => void {
+  return agent.ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    const prepared = route()
+    if (prepared?.reasoningEffort === undefined) return decision
+    // `modelSelection` is the object step preparation captured; the published payload type does not name it yet.
+    const selection = (payload as { modelSelection?: ModelSelection }).modelSelection
+    if (selection === undefined || !sameRoute(selection, prepared)
+      || selection.reasoningEffort === prepared.reasoningEffort) return decision
+    selection.reasoningEffort = prepared.reasoningEffort
+    return decision
+  }, { prepend: true })
+}
+/** The route a Session holds, as a selection to guard: the last `model/selection` it took, else its request header. */
+function heldRoute(agent: Agent): ModelSelection | undefined {
+  const kept = runningRoute(agent)
+  return kept === undefined ? undefined : { provider: kept.provider, model: kept.model,
+    ...(kept.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(kept.reasoningEffort) }) }
+}
+/**
  * Routes a Session's steps onto the route the plugin selected for it. The host's selection hook answers for every Session
  * with one shared `current`, so a step of this Session may be handed a route it was not prepared with, which the loop
  * refuses ("use agent.model.select() before step preparation"). This hook runs after it and answers only for its own Agent,
@@ -57,6 +83,7 @@ function useRoleModel(agent: Agent, seed: ModelSelection, route: ModelSelectionR
       return { ...others, provider: selected.provider, model: selected.model,
         ...(selected.reasoningEffort === undefined ? {} : { reasoningEffort: selected.reasoningEffort }) }
     }, { prepend: true }),
+    guardStepEffort(agent, () => route.assembled),
   ]
   return () => disposers.forEach(dispose => dispose())
 }
@@ -83,7 +110,11 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
     }
     selected = current
   }
-  if (!selected && (agent.session.requestHeader() || selection)) return
+  // A Session that already ran keeps its route, but a scheduler may still rewrite the effort of one of its steps.
+  if (!selected && (agent.session.requestHeader() || selection)) {
+    agent.ctx.effect(() => guardStepEffort(agent, () => heldRoute(agent)))
+    return
+  }
   if (!model) return
   if (!selected) {
     selected = await resolveRoleModel(ctx, model)
