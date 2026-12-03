@@ -1,0 +1,74 @@
+/** A model requirement is evidence from the Session, not a claim in a report: the ticket records the route that ran. */
+import { afterEach, expect, it } from 'vitest'
+import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+
+let h: Host | undefined
+afterEach(async () => { await h?.stop(); h = undefined })
+
+const FLASH = { provider: 'raccoon', model: 'sn-deepseek-v4-1-flash-1017' }
+const KIMI = { provider: 'magpie', model: 'raccoon/sn-kimi-k3-1-pro', reasoningEffort: 'max' }
+
+/** Give the Session of `sessionId` the route a real one reports in its request header. */
+function ran(sessionId: string, route: { provider: string; model: string; reasoningEffort?: string }) {
+  const session = (h!.agents.get(sessionId) as unknown as { session: Record<string, unknown> }).session
+  session.requestHeader = () => ({ config: route })
+}
+
+/** Pin a route on the ticket, as a trigger or a routing decision does at acceptance. */
+function pin(ticketId: string, route: { provider: string; model: string; reasoningEffort?: string }) {
+  const tickets = h!.runtime.store.tickets
+  const ticket = tickets.get(ticketId)!
+  ticket.model = route
+  tickets.save(ticket)
+}
+
+const covered = (item: string) => ({ item, status: 'done' as const, evidence: 'pnpm check' })
+
+it('records the route the worker Session ran on, and shows it on the ticket card next to the required one', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归'), ['修好回归'])
+  pin(ticket.id, KIMI)
+  ran(sessionId, { ...KIMI })
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Halfway.', completion: [covered('修好回归')] })
+  const stored = h.runtime.store.tickets.get(ticket.id)!
+  expect(stored.ranOn).toMatchObject({ provider: 'magpie', model: 'raccoon/sn-kimi-k3-1-pro', reasoningEffort: 'max' })
+  expect(stored.ranOn!.at).toEqual(expect.any(String))
+  const card = await h.runTool(h.runtime.masterId, 'orchestrator_read', { resource: `ticket/${ticket.id}` }) as Record<string, unknown>
+  expect(card).toMatchObject({ ran_on: { model: 'raccoon/sn-kimi-k3-1-pro' }, model: { model: 'raccoon/sn-kimi-k3-1-pro' } })
+})
+
+it('does not let a ticket that requires one route report ready from another, and says both routes', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归'), ['修好回归'])
+  pin(ticket.id, KIMI)
+  ran(sessionId, FLASH)
+  const result = await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done.',
+    completion: [covered('修好回归')] })
+  expect(result).toMatchObject({ state: 'blocked' })
+  const stored = h.runtime.store.tickets.get(ticket.id)!
+  expect(stored.ended).toBeUndefined()
+  expect(stored.verifiedAt).toBeUndefined()
+  expect(stored.assignments.at(-1)!.report!.summary).toContain('raccoon/sn-deepseek-v4-1-flash-1017')
+  expect(stored.assignments.at(-1)!.report!.summary).toContain('raccoon/sn-kimi-k3-1-pro')
+  expect(stored.ranOn).toMatchObject({ model: 'sn-deepseek-v4-1-flash-1017' })
+})
+
+it('ends the ticket as completed when the required route is the one that ran', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归'), ['修好回归'])
+  pin(ticket.id, KIMI)
+  ran(sessionId, { ...KIMI })
+  const result = await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done.', completion: [covered('修好回归')] })
+  expect(result).toMatchObject({ state: 'ready' })
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'completed' })
+})
+
+it('keeps enforcing the done list when the ticket pins no route, so a fixed model is not required to use the gate', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归'), ['修好回归'])
+  ran(sessionId, FLASH)
+  const result = await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done.',
+    completion: [{ item: '修好回归', status: 'done' }] })
+  expect(result).toMatchObject({ state: 'progress', uncovered: ['修好回归'] })
+  expect(h.runtime.store.tickets.get(ticket.id)!.ranOn).toMatchObject({ model: 'sn-deepseek-v4-1-flash-1017' })
+})

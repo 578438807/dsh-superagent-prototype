@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection, ModelSelectionRef } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
+import type { WorkerRoute } from '../core/index.ts'
 
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<ModelSelection> {
@@ -111,4 +112,24 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
     return () => disposers.forEach(dispose => dispose())
   })
   if (appended) await ctx.sessionPersistence.flush()
+}
+
+/**
+ * The route a Session is really running on: the last `model/selection` it took, else the route its request header records,
+ * and `undefined` when neither is readable. The host records this on the ticket (`ranOn`), so a model requirement is
+ * evidence read from the Session rather than a claim in a report.
+ */
+export function runningRoute(agent: Agent | undefined): WorkerRoute | undefined {
+  if (!agent) return undefined
+  try {
+    const events = agent.session.snapshotEvents() as readonly { type: string; data: unknown }[]
+    const selection = events.filter(event => event.type === 'model/selection').at(-1)?.data as ModelSelection | undefined
+    const route = selection ?? agent.session.requestHeader()?.config
+    if (!route) return undefined
+    const effort = route.reasoningEffort
+    return { provider: route.provider, model: route.model, ...(effort ? { reasoningEffort: String(effort) } : {}) }
+  } catch {
+    // A Session the host cannot read, such as one already disposed, says nothing about a route.
+    return undefined
+  }
 }

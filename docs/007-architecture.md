@@ -424,6 +424,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/acceptance-no-new-work.spec.ts` | A `ready` report that found nothing new: the reason it must give, and the idle run it records |
 | `tests/acceptance-soft.spec.ts` | The soft review of a worker's report against a rule's subjective criteria |
 | `tests/completion-gate.spec.ts` | A ticket's frozen done list: a `ready` report that does not account for every item is recorded `progress`, a merge whose last report is not that ready one stays a milestone, and a covering report ends the ticket |
+| `tests/model-route.spec.ts` | The route a worker's Session really ran on: recorded on the ticket as `ranOn` and shown on its card, and a `ready` report from a route the ticket does not pin is stored as `blocked` |
+| `tests/succession.spec.ts` | Store-wide cleanup of tickets whose work no successor took over: a `blocked` or handed-back ticket is listed until the work continues, and one whose goal was met never is |
 | `tests/goal-continuation.spec.ts` | The host continuing an open ticket on its own: uncovered done items start the worker again after its cooldown, a person it waits on is left alone, and its limit stops the same items spinning |
 | `tests/extension.spec.ts` | A worker asking for one more assignment, and the rule budget that decides it |
 | `tests/contract-terms.spec.ts` | The terms of the acceptance contract shared by rules, reports and the panel |

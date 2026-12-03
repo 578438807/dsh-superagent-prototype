@@ -418,12 +418,21 @@ it('stops a ticket on a person\'s instruction for good, and resumes an ended one
   expect(stopped.ended).toEqual({ at: expect.any(String), by: 'human', outcome: 'stopped' })
   expect(stopped.assignments[0]).not.toHaveProperty('endedReason')
   expect(agents.get(sessionId)!.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
-  // A stop withdraws the mandate: later messages wait as context, and only new work restarts it.
-  const guest = feishu('6', '继续吧', { mentions: [], root_id: 'om_1', sender_id: 'ou_guest' })
-  await receive(guest)
+  // A system-generated message cannot lift a person's stop: only a person's own words do.
+  const notice = { ...feishu('6', 'CI 跑完了', { root_id: 'om_1' }), human: false }
+  await receive(notice)
   await runtime.pump()
   expect(runtime.store.tickets.get(ticket.id)!.ended).toBeDefined()
-  await expect(route({ kind: 'attach', ticket_id: ticket.id, trigger_id: guest.id })).rejects.toThrow('stopped')
+  await expect(route({ kind: 'attach', ticket_id: ticket.id, trigger_id: notice.id })).rejects.toThrow('stopped')
+  // A person writing again on the ticket's thread lifts the stop: a mis-stop is recovered at once, under the frozen mandate.
+  const guest = feishu('7', '继续吧', { mentions: [], root_id: 'om_1', sender_id: 'ou_guest' })
+  await receive(guest)
+  await route({ kind: 'attach', ticket_id: ticket.id, trigger_id: guest.id })
+  await runtime.pump()
+  const lifted = runtime.store.tickets.get(ticket.id)!
+  expect(lifted.ended).toBeUndefined()
+  expect(lifted.inputs.some(input => input.kind === 'resumed')).toBe(true)
+  expect(lifted.mandate.done_when).toEqual(ticket.mandate.done_when)
   // A ticket that ended by itself resumes on a person's message on its thread, whoever sent it.
   const other = await acceptedTicket(feishu('20', '@bot 修另一个'))
   await runTool(other.sessionId, 'orchestrator_report', { state: 'dropped', summary: 'not reproduced' })

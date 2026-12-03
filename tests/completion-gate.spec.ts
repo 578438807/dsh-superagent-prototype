@@ -40,6 +40,16 @@ it('treats a ready report that leaves a frozen item out the same way, even when 
   expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
 })
 
+it('keeps a frozen item uncovered when its claim carries no evidence, since a bare done proves nothing', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归并补测试'), items)
+  const result = await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Both parts are done.',
+    completion: [{ item: '修好回归', status: 'done', evidence: 'pnpm check' }, { item: '补上测试', status: 'done' }] })
+  expect(result).toMatchObject({ state: 'progress', uncovered: ['补上测试'] })
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!.summary).toContain('补上测试')
+})
+
 it('ends the ticket once the ready report covers every frozen item', async () => {
   h = await startRuntime()
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归并补测试'), items)

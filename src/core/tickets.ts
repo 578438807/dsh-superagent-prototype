@@ -1,7 +1,7 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, readUntil, reportEnded, runningAssignment, settled, threadKey, uncoveredDone,
+import { latestAssignment, latestReport, liveTicket, needSuccessor, readUntil, reportEnded, runningAssignment, settled, threadKey, uncoveredDone,
   waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
@@ -60,8 +60,14 @@ export class Tickets extends EnginePart {
     const declared = outcome.tools ?? primary?.tools
     if (declared?.length) ticket.tools = [...declared]
     if (primary?.model) ticket.model = { ...primary.model }
+    // A ticket that takes over from one that ended failed, blocked or stopped keeps the link both ways, and inherits the route
+    // the earlier one was pinned to, so the goal continues under the requirement it was accepted with (see `succession`).
+    const replaced = this.predecessor(triggerIds)
+    if (replaced) ticket.supersedes = replaced.id
+    if (!ticket.model && replaced?.model) ticket.model = { ...replaced.model }
     const assignment = this.newAssignment(ticket)
     this.repo.tickets.save(ticket)
+    if (replaced) { replaced.supersededBy = id; this.repo.tickets.save(replaced) }
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
     if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
     this.options.executor.start(this.require(id), assignment)
@@ -132,7 +138,7 @@ export class Tickets extends EnginePart {
   }
   /**
    * The Trigger to attach to a ticket, once the ticket may take it.
-   * @throws UserError when the trigger or ticket is unknown, a ticket's worker still decides the trigger, a person stopped the ticket, or an ended ticket's Mandate no longer revalidates.
+   * @throws UserError when the trigger or ticket is unknown, a ticket's worker still decides the trigger, a ticket a person stopped takes a message no person wrote, or an ended ticket's Mandate no longer revalidates.
    */
   attachable(ticketId: string, triggerId: string): Trigger {
     const trigger = this.repo.triggers.get(triggerId)
@@ -140,7 +146,9 @@ export class Tickets extends EnginePart {
     // A follow-up that reached a ticket goes elsewhere only once the workers that decide it hand it back.
     this.leftToWorkers(trigger)
     const current = this.require(ticketId)
-    if (current.ended?.by === 'human') throw new UserError('ticketStopped')
+    // A person's stop is lifted only by a person: a message written now is current authority for the same scope, while a bot,
+    // a CI notice or an old authorization never revives a ticket a person stopped (see `wake`).
+    if (current.ended?.by === 'human' && !trigger.human) throw new UserError('ticketStopped')
     if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError('mandateRevoked')
     return trigger
   }
@@ -335,29 +343,47 @@ export class Tickets extends EnginePart {
     }
   }
   /**
-   * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval
-   * and no Decision, since nothing new is authorized. One whose Mandate the current Policy no longer holds stays ended and
-   * takes nothing (see `refuse`). While processing is paused the message waits, and the first pass after the pause resumes
-   * the ticket under the Policy then. Reads the ticket afresh, so it is idempotent and leaves an already-resumed ticket alone.
+   * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval and no
+   * new Decision, since the Mandate still names the work. A person's message also lifts a stop that person made, because writing
+   * again is current authority for the same scope, while no bot, CI notice or old authorization does. One whose Mandate the
+   * current Policy no longer holds stays ended and takes nothing (see `refuse`). While processing is paused the message waits,
+   * and the first pass after the pause resumes the ticket under the Policy then. Reads the ticket afresh, so it is idempotent and
+   * leaves an already-resumed ticket alone.
    */
   wake(ticketId: string): void {
     const ticket = this.repo.tickets.get(ticketId)
-    if (!ticket || liveTicket(ticket) || ticket.ended?.by === 'human' || !ticket.undelivered.length) return
+    if (!ticket || liveTicket(ticket) || !ticket.undelivered.length) return
     const policy = this.policy()
     if (policy.paused) return
     if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
-    // Only a human's message resumes an ended ticket; bot/CI triggers wait alongside inputs from before the ticket ended.
+    // Only a human's message resumes an ended ticket, so a stopped one is lifted only by the same kind of authority that made the
+    // stop; bot/CI triggers wait alongside inputs from before the ticket ended.
     const first = ticket.undelivered.map(id => ticket.inputs.find(input => input.id === id)).find(input => input?.kind === 'trigger' && input.human)
     if (first?.kind !== 'trigger') return
     const at = this.now()
+    const stopped = ticket.ended?.by === 'human'
     delete ticket.ended; ticket.updatedAt = at
     const assignment = this.newAssignment(ticket)
-    // Prepend the resumed marker so it is delivered ahead of the waiting messages.
-    const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', first.triggerId), kind: 'resumed', triggerId: first.triggerId, at }
+    // Prepend the resumed marker so it is delivered ahead of the waiting messages, saying what lifted a stop that was in force.
+    const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', first.triggerId), kind: 'resumed', triggerId: first.triggerId, at,
+      ...stopped ? { note: 'The person who stopped this ticket wrote again, which lifts the stop; resume the unchanged work and report against the done list it already froze.' } : {} }
     ticket.inputs.push(resumed); ticket.undelivered.unshift(resumed.id)
     this.repo.tickets.save(ticket)
     this.options.executor.start(ticket, assignment)
     this.emit('ticket.resumed', { ticketId, triggerId: first.triggerId })
+  }
+  /**
+   * The ended ticket a new one takes over from: the most recent one in the whole store that ended failed, blocked or stopped
+   * while sharing a Thread with the Trigger that started the new ticket, and that nothing succeeded yet. A stop a person made
+   * counts, so work that was wrongly stopped continues in a successor that carries the same goal.
+   */
+  private predecessor(triggerIds: readonly string[]): Ticket | undefined {
+    const keys = new Set(triggerIds.flatMap(id => (this.repo.triggers.get(id)?.threads ?? []).map(threadKey)))
+    if (!keys.size) return undefined
+    // The ended ticket's own Inputs are let go when it ends, so the Threads it came from are read from its origin Triggers.
+    const shared = (ids: readonly string[]): boolean => ids.some(id => (this.repo.triggers.get(id)?.threads ?? []).some(ref => keys.has(threadKey(ref))))
+    return this.repo.tickets.list().find(ticket => needSuccessor(ticket) && !ticket.supersededBy
+      && (shared(ticket.origin.triggerIds) || (ticket.follows ?? []).some(item => keys.has(item.thread))))
   }
   /** The Triggers of a ticket's trigger Inputs, or of those of them whose Input ids are `ids`. */
   private triggersOf(ticket: Ticket, ids?: readonly string[]): Trigger[] {
