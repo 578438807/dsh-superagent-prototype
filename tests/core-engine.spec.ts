@@ -875,7 +875,10 @@ describe('attach', () => {
     h.setVersion('v1')
     const stopped = accepted(h, '3', 't3').ticketId!
     h.engine.stopTicket(stopped)
-    expect(() => h.engine.attach(stopped, '2')).toThrow(new UserError('ticketStopped'))
+    // A stop a person made is lifted only by a person: a bot's message cannot revive it, while a person's can (see the
+    // mis-stop recovery cases).
+    h.engine.receive(trigger('6', { human: false }))
+    expect(() => h.engine.attach(stopped, '6')).toThrow(new UserError('ticketStopped'))
     expect(() => h.engine.attach('missing', '2')).toThrow(new UserError('unknownTicket'))
   })
   it('ends the batch Eval of a message attached to a ticket and assesses the rest again, leaving the message to that ticket', () => {
@@ -1699,5 +1702,46 @@ describe('ignores from the card', () => {
     // Accepting an inferred candidate still takes an assessment's matched rules.
     h.engine.receive(trigger('5', { actor: guest })); h.engine.reevaluate('5'); h.pump()
     expect(() => h.engine.decide('5', { kind: 'accept', title: 'Fix', scope: 'small', reason: 'chat' })).toThrow(new UserError('notExplicit'))
+  })
+})
+
+describe('mis-stop recovery and succession', () => {
+  it('lifts a stop the same person made when that person writes again, and keeps the frozen done list', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested', acknowledgement: 'ok', done_when: ['补上测试'] })
+    h.settle()
+    const ticketId = decision.ticketId!
+    h.engine.stopTicket(ticketId, '先停一下')
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ by: 'human', outcome: 'stopped' })
+    h.engine.receive(trigger('2')); h.pump()
+    h.engine.attach(ticketId, '2')
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket.ended).toBeUndefined()
+    expect(ticket.mandate.done_when).toEqual(['补上测试'])
+    expect(ticket.inputs.filter(input => input.kind === 'resumed')).toMatchObject([{ triggerId: '2', note: expect.stringContaining('lifts the stop') }])
+  })
+  it('does not let a bot lift the stop a person made', () => {
+    const h = harness()
+    const decision = accepted(h)
+    const ticketId = decision.ticketId!
+    h.engine.stopTicket(ticketId, 'stop')
+    h.engine.receive(trigger('2', { human: false })); h.pump()
+    expect(() => h.engine.attach(ticketId, '2')).toThrow(new UserError('ticketStopped'))
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ by: 'human' })
+  })
+  it('links the ticket that takes over a stopped ticket whose mandate the policy no longer holds', () => {
+    const h = harness()
+    // The stopped ticket and the new message share one Thread, so the successor takes the goal over.
+    const stopped = accepted(h).ticketId!
+    h.engine.stopTicket(stopped, 'stop')
+    h.setVersion('revoked')
+    h.engine.receive(trigger('2')); h.pump()
+    const before = new Set(h.repo.tickets.list().map(ticket => ticket.id))
+    h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Fix again', scope: 'small', reason: 'requested', acknowledgement: 'ok' })
+    h.settle()
+    const successor = h.repo.tickets.list().find(ticket => !before.has(ticket.id))!
+    expect(successor.supersedes).toBe(stopped)
+    expect(h.repo.tickets.get(stopped)!.supersededBy).toBe(successor.id)
   })
 })

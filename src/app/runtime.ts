@@ -19,7 +19,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, latestReport, reasonText, uncoveredDone, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, latestReport, reasonText, succession, uncoveredDone, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -134,7 +134,7 @@ export class Runtime extends Service implements SourceHost {
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket, agent) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
@@ -242,6 +242,13 @@ export class Runtime extends Service implements SourceHost {
       const items = uncoveredDone(ticket.mandate.done_when, latestReport(ticket)?.completion)
       if (items.length > 0) this.engine.continueGoal(ticket.id, items)
     }
+    // Work that ended failed, blocked or stopped has to be taken over by another ticket, and the list comes from the whole store
+    // rather than from what someone remembers. Each day speaks about the set once, so a heartbeat loop does not repeat itself.
+    const { orphans } = succession(this.store.tickets.list())
+    if (!orphans.length) return
+    const listed = orphans.slice(0, 20).map(item => `- ${item.ticket} (${item.state}) ${item.title}`).join('\n')
+    this.sessions.relay(`succession:${localDate(new Date())}`,
+      `These tickets ended failed, blocked or stopped, and no ticket has taken their work over:\n${listed}\n\nGive each a successor ticket by accepting its work explicitly, or say in that ticket's thread why the work is not continued.`)
   }
   /** Asks for today's summary once, in the last stretch of the window, whether or not tickets are open. */
   private summarize(): void {

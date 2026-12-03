@@ -146,21 +146,57 @@ export interface Mandate {
 
 /**
  * One item of a ticket's done list as a report claims it: `done` with its evidence, `waived` when it is deliberately not
- * done, or `open` when work is left, which keeps the report from counting as ready.
+ * done, or `open` when work is left, which keeps the report from counting as ready. `evidence` is what proves a `done` or
+ * `waived` claim; a claim without it is a claim only, and drives nothing (see `uncoveredDone`).
  */
 export interface Completion { item: string; status: 'done' | 'waived' | 'open'; evidence?: string }
 
 const normalizeItem = (text: string): string => text.replace(/\s+/g, ' ').trim().toLowerCase()
 
+/** Whether a claim says its item is covered: `done` or `waived`, and pointing at what proves it. */
+const covering = (entry: Completion): boolean => entry.status !== 'open' && (entry.evidence ?? '').trim() !== ''
+
 /**
  * The done items a `ready` report leaves uncovered: each frozen item (`mandate.done_when`) without a `done` or `waived`
- * claim, and each item the report itself marks `open`. Empty means the report may count as ready.
+ * claim that carries its evidence, and each item the report itself marks `open`. A claim with no evidence covers nothing:
+ * the acceptance the person asked for is evidence, not an assertion, so a bare `done` keeps its item uncovered. Empty means
+ * the report may count as ready.
  */
 export function uncoveredDone(frozen: readonly string[] | undefined, completion: readonly Completion[] | undefined): string[] {
-  const claimed = new Set((completion ?? []).filter(entry => entry.status !== 'open').map(entry => normalizeItem(entry.item)))
+  const claimed = new Set((completion ?? []).filter(covering).map(entry => normalizeItem(entry.item)))
   const missing = (frozen ?? []).filter(item => !claimed.has(normalizeItem(item)))
   const open = (completion ?? []).filter(entry => entry.status === 'open').map(entry => entry.item)
   return [...missing, ...open.filter(item => !missing.some(other => normalizeItem(other) === normalizeItem(item)))]
+}
+
+/**
+ * Whether a ticket's work ended without its goal met and no running worker can continue it: a person stopped it, its worker
+ * handed it back (`dropped`), or its last report failed or was blocked and no Assignment runs. Such a ticket needs a successor
+ * ticket to take the work over, which the successor records on it as `supersededBy`.
+ */
+export function needSuccessor(ticket: Ticket): boolean {
+  if (ticket.ended) return ticket.ended.outcome === 'stopped' || ticket.ended.outcome === 'dropped'
+  const report = latestReport(ticket)
+  return !!report && (report.state === 'failed' || report.state === 'blocked') && !runningAssignment(ticket)
+}
+
+/**
+ * How a store's tickets stand in the succession of work: `replaced` names the ticket that took each one's goal over, and
+ * `orphans` the ones nothing succeeded, newest first. Callers pass the whole store, since a cleanup that looks only at the
+ * tickets a person remembers leaves the rest behind.
+ */
+export function succession(tickets: readonly Ticket[]): { replaced: { ticket: string; by: string }[]
+  orphans: { ticket: string; title: string; state: string; at: string }[] } {
+  const replaced: { ticket: string; by: string }[] = []
+  const orphans: { ticket: string; title: string; state: string; at: string }[] = []
+  for (const ticket of tickets) {
+    if (!needSuccessor(ticket)) continue
+    const state = ticket.ended?.outcome ?? latestReport(ticket)?.state ?? 'unknown'
+    const at = ticket.ended?.at ?? latestReport(ticket)?.at ?? ticket.updatedAt
+    if (ticket.supersededBy) replaced.push({ ticket: ticket.id, by: ticket.supersededBy })
+    else orphans.push({ ticket: ticket.id, title: ticket.title, state, at })
+  }
+  return { replaced, orphans }
 }
 
 /** Active trigger evaluation on a thread; at most one exists per thread. */
@@ -281,8 +317,8 @@ export type TicketInput =
   | { id: string; kind: 'policy-changed'; from: string; to: string; at: string; effect?: PolicyEffect }
   /** A Decision reopened the ticket; written before ended tickets resumed on their own. */
   | { id: string; kind: 'reopen'; decisionId: string; at: string }
-  /** A human's message on one of its Threads resumed the ended ticket under its unchanged Mandate. */
-  | { id: string; kind: 'resumed'; triggerId: string; at: string }
+  /** A human's message on one of its Threads resumed the ended ticket under its unchanged Mandate; `note` says why. */
+  | { id: string; kind: 'resumed'; triggerId: string; at: string; note?: string }
   | { id: string; kind: 'text'; text: string; at: string }
   /** A fact the main Session gave the ticket from other work: context, which asks for nothing and grants nothing. */
   | { id: string; kind: 'note'; text: string; at: string }
@@ -309,6 +345,17 @@ export interface Attention { id: string; question: string; triggerId?: string }
  * Session, never a grant: a worker cannot unmask, install or approve a tool, so the main Session decides what to do with it.
  */
 export interface ToolRequest { tool: string; capability?: string; reason: string; at: string }
+/** A model route a Session runs on: the provider, model and reasoning effort it was actually configured with. */
+export interface WorkerRoute { provider: string; model: string; reasoningEffort?: string }
+
+/** Whether two routes differ in the parts that pick the model; effort is reported, not enforced. */
+export const routeDiffers = (left: WorkerRoute | null | undefined, right: WorkerRoute | null | undefined): boolean =>
+  !!left && !!right && (left.provider !== right.provider || left.model !== right.model)
+
+/** A route in words, for a report that has to say which one ran. */
+export const routeText = (route: WorkerRoute): string =>
+  `${route.provider}/${route.model}${route.reasoningEffort ? ` (effort ${route.reasoningEffort})` : ''}`
+
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
   id: string
@@ -322,7 +369,19 @@ export interface Ticket {
   /** What its workers asked for beyond `tools`, oldest first, for the main Session to decide; carrying one grants nothing. */
   toolRequests?: ToolRequest[]
   /** A route fixed for this ticket alone, independent of later shared executor changes. */
-  model?: { provider: string; model: string; reasoningEffort?: string }
+  model?: WorkerRoute
+  /**
+   * The route its worker's Session really ran on at its latest report, read by the host from the Session, not from the
+   * report: a ticket whose `model` the Session did not take records it here, and cannot report ready (see `Assignments`).
+   */
+  ranOn?: WorkerRoute & { at: string }
+  /**
+   * The ticket this one took over from, when the earlier one ended failed, blocked or stopped: cleanup reads the whole store
+   * through these links, so work continues in a known place instead of being lost with the ticket that had to stop.
+   */
+  supersedes?: string
+  /** The ticket that took this one's goal over, written when it is accepted; a failed, blocked or stopped ticket without it has no successor yet. */
+  supersededBy?: string
   mandate: Mandate
   /**
    * When its worker last reported `ready` with the ticket's done list covered. A close of a followed Thread ends the ticket

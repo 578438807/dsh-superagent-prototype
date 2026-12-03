@@ -1,5 +1,6 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { latestReport, liveTicket, uncoveredDone, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { appendFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -13,6 +14,7 @@ import { failureLine, recordFailure } from '../failures.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
+import { runningRoute } from '../role-models.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
@@ -34,7 +36,7 @@ export interface ExecutorToolsHost {
   sendReplies(): Promise<void>
 }
 
-export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
+export function executorTools(host: ExecutorToolsHost, ticket: Ticket, agent?: Agent): Tool[] {
   const ticketId = ticket.id
   return [
     readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
@@ -104,12 +106,15 @@ tool_request: z.array(z.object({ tool: z.string().trim().min(1).max(60),
         completion: z.array(z.object({
           item: z.string().min(1).max(200).describe("One done item: a frozen item of the ticket's done list, verbatim, or a part of the request this report covers."),
           status: z.enum(['done', 'waived', 'open']).describe('done with its evidence, waived as deliberately not delivered, or open while work is left.'),
-          evidence: z.string().min(1).max(400).optional().describe('What proves it: a file, a PR, a command and its result.'),
-        }).strict()).max(20).optional().describe("With state=ready: what the report delivers against the ticket's done list, one entry per frozen item or claimed part. A missing frozen item, or an item marked open, makes the host record the report as progress."),
+          evidence: z.string().min(1).max(400).optional().describe('What proves it: a file, a PR, a command and its result, a screenshot. A done or waived entry without it covers nothing: the host records the report as progress until every claim points at its evidence.'),
+        }).strict()).max(20).optional().describe("With state=ready: what the report delivers against the ticket's done list, one entry per frozen item or claimed part. A missing frozen item, an item marked open, or a done or waived entry with no evidence makes the host record the report as progress."),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
+        // The route this report comes from, read from the Session rather than taken from the report: the ticket records it,
+        // and a ticket whose own `model` the Session did not take records the report as blocked instead of ready.
+        const route = runningRoute(agent)
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
         let state: 'progress' | 'ready' | 'blocked' | 'failed' | 'dropped' = args.state
         let summary = args.summary
@@ -195,7 +200,8 @@ tool_request: z.array(z.object({ tool: z.string().trim().min(1).max(60),
             // Recorded only when the host accepted it as an idle round, so a report that bypassed nothing, or was failed on
             // the way, never carries the flag that stops a loop window.
             ...(idle && state === 'ready' ? { no_new_work: true } : {}),
-            ...(args.completion?.length ? { completion: args.completion } : {}) }
+            ...(args.completion?.length ? { completion: args.completion } : {}),
+            ...(route ? { route } : {}) }
           const updated = host.engine.report(ticketId, report)
           const relay = reportRelay(updated, report)
           if (relay) host.sessions.relay(relay.id, relay.text)

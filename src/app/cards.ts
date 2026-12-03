@@ -29,6 +29,8 @@ export function ticketCard(ticket: Ticket, stall?: WorkerStall) {
 return { ticket_id: ticket.id, title: ticket.title, state: stall ? 'idle' : cardState(ticket), strength: ticket.mandate.strength,
     ...(stall ? { stall } : {}),
     ...(ticket.mandate.done_when?.length ? { done_when: ticket.mandate.done_when } : {}),
+    // The route the worker's Session really ran on, next to the route the ticket requires, so a mismatch is visible on the card.
+    ...(ticket.ranOn ? { ran_on: ticket.ranOn, ...(ticket.model ? { model: ticket.model } : {}) } : {}),
     ...(pullOf(ticket) ? { pr_number: pullOf(ticket) } : {}), ...(ended ? { ended } : {}),
     ...(attention ? { attention: { question: attention.question, ...attention.triggerId ? { trigger_id: attention.triggerId } : {} } } : {}),
     ...(ticket.tools?.length ? { tools: ticket.tools } : {}),

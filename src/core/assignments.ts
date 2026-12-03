@@ -1,8 +1,8 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, reportEnded, runningAssignment, uncoveredDone } from './model.ts'
-import type { Completion, ReportState, Ticket } from './model.ts'
+import { latestAssignment, liveTicket, reportEnded, routeDiffers, routeText, runningAssignment, uncoveredDone } from './model.ts'
+import type { Completion, ReportState, Ticket, WorkerRoute } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -28,6 +28,12 @@ export interface WorkerReport {
    * the original goal met.
    */
   completion?: Completion[]
+  /**
+   * The route the worker's Session ran on when it reported, read from the Session by the host. It is recorded on the ticket
+   * as `ranOn`, and a ticket that pins its own `model` does not count as ready from another: a requirement that must hold in
+   * the real Session is not satisfied by a report saying it does.
+   */
+  route?: WorkerRoute
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 const EXTENSION_NOTE = 'The host granted this ticket one more assignment because your last progress report asked for it. Continue from where you stopped, do not repeat finished steps, and report the result again when done.'
@@ -127,11 +133,20 @@ export class Assignments extends EnginePart {
     if (reportEnded(assignment)) { assignment.state = 'running'; delete assignment.endedAt; delete assignment.endedReason }
     else if (assignment.state === 'ended') throw new UserError('assignmentEnded')
     const at = this.now()
+    // The route the Session really ran on, recorded on the ticket: what the assignment required has to hold in the Session,
+    // so the ticket carries the model that did the work rather than the one the report claims.
+    if (report.route) ticket.ranOn = { ...report.route, at }
+    // A ticket pinned to a route its Session did not take cannot deliver its goal from another model: the report is stored
+    // as blocked with both routes, which is a state a person acts on, instead of a ready the required route never produced.
+    const offRoute = report.state === 'ready' && routeDiffers(ticket.model, report.route)
+      ? `The ticket requires ${routeText(ticket.model!)} but this Session ran on ${routeText(report.route!)}. The host recorded this as blocked, not ready: either switch the Session to the required route and report again, or report blocked naming the route that could not be used.`
+      : undefined
     // A ready report whose done list is not covered is progress: the goal is not met because a milestone was.
-    const uncovered = report.state === 'ready' && !report.no_new_work ? uncoveredDone(ticket.mandate.done_when, report.completion) : []
-    const state: ReportState = uncovered.length ? 'progress' : report.state
-    // The stored summary says why the host read it as progress, so the relay and the ticket card carry the same reason.
-    const summary = uncovered.length ? `${report.summary}\n\nThe host recorded this as progress, not ready: the ticket's done items are not covered (${uncovered.join('; ')}). Report ready only once every frozen item is done or waived with its evidence.` : report.summary
+    const uncovered = !offRoute && report.state === 'ready' && !report.no_new_work ? uncoveredDone(ticket.mandate.done_when, report.completion) : []
+    const state: ReportState = offRoute ? 'blocked' : uncovered.length ? 'progress' : report.state
+    // The stored summary says why the host read the report as it did, so the relay and the ticket card carry the same reason.
+    const summary = offRoute ? `${report.summary}\n\n${offRoute}`
+      : uncovered.length ? `${report.summary}\n\nThe host recorded this as progress, not ready: the ticket's done items are not covered (${uncovered.join('; ')}). Report ready only once every frozen item is done or waived with its evidence.` : report.summary
     const previous = ticket.attention
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
     const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
