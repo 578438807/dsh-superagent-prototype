@@ -373,15 +373,102 @@ export interface ReviewRoute {
   reasoningEffort?: string
 }
 
+/** The parts of a stream chunk the reviewer reads: its text, and the reason the run ended the way it did. */
+export interface ReviewerChunk {
+  type: string
+  text?: string
+  reason?: { kind?: string; failure?: { message?: string; code?: string } }
+}
+
 /** Minimal shape of the llm service used here; the real `LlmRuntime` satisfies it. */
 export interface Reviewer {
   stream(options: {
     provider: string
     model: string
+    reasoningEffort?: string
     messages: { role: 'user'; content: { type: 'text'; text: string }[] }[]
     system?: string
     signal?: AbortSignal
-  }): AsyncIterable<{ type: string; text?: string }>
+  }): AsyncIterable<ReviewerChunk>
+}
+
+/** Times the reviewer is asked before the soft check reports it unavailable; a failed run is worth one re-ask. */
+const REVIEW_ATTEMPTS = 2
+
+/** One complete answer: the text it streamed and the failure that ended it, if any. */
+interface Answer {
+  text: string
+  failure: string
+}
+
+/**
+ * Reads a whole reviewer answer, including the terminal `finish` chunk. A run whose reason is `error` or `aborted`
+ * produced no usable answer even when some text arrived first, so it is reported as a failure for the caller to retry
+ * instead of being blamed on the report.
+ */
+async function readAnswer(reviewer: Reviewer, route: ReviewRoute, prompt: string, signal: AbortSignal): Promise<Answer> {
+  const text: string[] = []
+  let failure = ''
+  try {
+    for await (const chunk of reviewer.stream({
+      provider: route.provider,
+      model: route.model,
+      ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
+      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      signal,
+    })) {
+      if (chunk.type === 'text-delta' && chunk.text) text.push(chunk.text)
+      if (chunk.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) {
+        failure = [chunk.reason.kind, chunk.reason.failure?.code, chunk.reason.failure?.message].filter(Boolean).join(': ')
+      }
+    }
+  } catch (error) {
+    failure = (error as Error).message || String(error)
+  }
+  return { text: text.join(''), failure }
+}
+
+/** Every JSON object in `text` that parses, braces balanced outside strings so fences and prose around it are fine. */
+// ponytail: O(n^2) over one short model answer; start at the next `{` only if answers ever grow past a few KB.
+function jsonObjects(text: string): unknown[] {
+  const found: unknown[] = []
+  for (let start = text.indexOf('{'); start >= 0; start = text.indexOf('{', start + 1)) {
+    let depth = 0
+    let quoted = false
+    let escaped = false
+    for (let index = start; index < text.length; index++) {
+      const character = text.charAt(index)
+      if (quoted) {
+        if (escaped) escaped = false
+        else if (character === '\\') escaped = true
+        else if (character === '"') quoted = false
+      } else if (character === '"') quoted = true
+      else if (character === '{') depth++
+      else if (character === '}' && --depth === 0) {
+        try { found.push(JSON.parse(text.slice(start, index + 1))) } catch { /* not the answer; keep scanning */ }
+        break
+      }
+    }
+  }
+  return found
+}
+
+/** The first object the reviewer answered with that actually carries a boolean `pass`. */
+function verdictOf(text: string): { passed: boolean; reasons: string[] } | undefined {
+  for (const parsed of jsonObjects(text)) {
+    if (!parsed || typeof parsed !== 'object') continue
+    const { pass, reasons } = parsed as { pass?: unknown; reasons?: unknown }
+    if (typeof pass !== 'boolean') continue
+    if (pass) return { passed: true, reasons: [] }
+    const list = Array.isArray(reasons) ? reasons.map(String) : []
+    return { passed: false, reasons: list.length ? list : ['soft reviewer rejected the report'] }
+  }
+  return undefined
+}
+
+/** A one-line, length-capped copy of an answer, for the failure the worker sees. */
+function quotation(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().slice(0, 160)
 }
 
 /**
@@ -405,24 +492,19 @@ export async function reviewSoft(reviewer: Reviewer, route: ReviewRoute | undefi
     '',
     'Answer with one JSON object and nothing else: {"pass": true|false, "reasons": ["..."]}',
   ].join('\n')
-  let text = ''
-  let failed = ''
-  try {
-    for await (const chunk of reviewer.stream({ provider: route.provider, model: route.model, messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }], signal })) {
-      if (chunk.type === 'text-delta' && chunk.text) text += chunk.text
+  const trail: string[] = []
+  let transport = false
+  for (let attempt = 1; attempt <= REVIEW_ATTEMPTS; attempt++) {
+    const answer = await readAnswer(reviewer, route, attempt === 1 ? prompt : `${prompt}\n\nYour previous answer could not be used (${trail[trail.length - 1]}). Reply with one JSON object and nothing else.`, signal)
+    if (signal.aborted) return { passed: false, reasons: ['soft reviewer unavailable: aborted'], invalid: [] }
+    if (!answer.failure) {
+      const verdict = verdictOf(answer.text)
+      if (verdict) return { ...verdict, invalid: [] }
     }
-  } catch (error) {
-    failed = (error as Error).message
+    if (answer.failure) transport = true
+    trail.push(answer.failure || (answer.text.trim() ? `answered without a JSON verdict: ${quotation(answer.text)}` : 'answered with no text'))
   }
-  if (failed) return { passed: false, reasons: [`soft reviewer unavailable: ${failed}`], invalid: [] }
-  const start = text.indexOf('{')
-  const end = text.lastIndexOf('}')
-  if (start < 0 || end <= start) return { passed: false, reasons: ['soft reviewer answered without JSON'], invalid: [] }
-  try {
-    const parsed = JSON.parse(text.slice(start, end + 1)) as { pass?: unknown; reasons?: unknown }
-    const reasons = Array.isArray(parsed.reasons) ? parsed.reasons.map(String) : []
-    return { passed: parsed.pass === true, reasons: parsed.pass === true ? [] : reasons.length ? reasons : ['soft reviewer rejected the report'], invalid: [] }
-  } catch {
-    return { passed: false, reasons: ['soft reviewer answered with unparsable JSON'], invalid: [] }
-  }
+  const attempts = `${REVIEW_ATTEMPTS} attempts: ${trail.join('; ')}`
+  if (transport) return { passed: false, reasons: [`soft reviewer unavailable: ${attempts}`], invalid: [] }
+  return { passed: false, reasons: [`soft reviewer answered without JSON: ${attempts}`], invalid: [] }
 }
