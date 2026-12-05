@@ -16,6 +16,13 @@ export function shimArgs(args: string[], platform: NodeJS.Platform = process.pla
   return args.map(argument => argument.replace(/\^/g, '^^').replace(/&/g, '^^^&').replace(/%/g, '%%'))
 }
 /**
+ * Applies those escapes only when the program itself is a batch shim: `execFile` passes argv directly to a normal executable,
+ * so escaping `gh.exe`'s GitHub URL corrupts percent-encoded cursors and makes GitHub reject the request as HTTP 400.
+ */
+export function shimArgsFor(program: string, args: string[], platform: NodeJS.Platform = process.platform): string[] {
+  return platform === 'win32' && /\.(?:cmd|bat)$/i.test(basename(program)) ? shimArgs(args, platform) : args
+}
+/**
  * Error thrown by Commands when a CLI invocation fails, capturing stderr diagnostics, API error codes, and exit status without echoing command arguments.
  * Source channels and pollers inspect its code to distinguish deleted conversations from retryable failures.
  */
@@ -75,7 +82,7 @@ export class Commands {
   withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal])) : this }
   async run(program: string, args: string[], cwd?: string): Promise<string> {
     try {
-      const { stdout } = await exec(program, shimArgs(args), { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
+      const { stdout } = await exec(program, shimArgsFor(program, args), { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
         env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
       return stdout
     } catch (error) { throw commandError(error, program) }

@@ -875,7 +875,10 @@ describe('attach', () => {
     h.setVersion('v1')
     const stopped = accepted(h, '3', 't3').ticketId!
     h.engine.stopTicket(stopped)
-    expect(() => h.engine.attach(stopped, '2')).toThrow(new UserError('ticketStopped'))
+    // A stop a person made is lifted only by a person: a bot's message cannot revive it, while a person's can (see the
+    // mis-stop recovery cases).
+    h.engine.receive(trigger('6', { human: false }))
+    expect(() => h.engine.attach(stopped, '6')).toThrow(new UserError('ticketStopped'))
     expect(() => h.engine.attach('missing', '2')).toThrow(new UserError('unknownTicket'))
   })
   it('ends the batch Eval of a message attached to a ticket and assesses the rest again, leaving the message to that ticket', () => {
@@ -1056,6 +1059,9 @@ describe('ticket commands', () => {
     // It started from someone's PR and opened its own.
     h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-5' }, false)
     h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-7' }, true)
+    // Its work is reported ready for review, but a close is a milestone: only the report verified against the ticket's own work ends it.
+    h.engine.report(ticketId, { state: 'ready', summary: 'PR ready' })
+    expect(h.repo.tickets.get(ticketId)).not.toHaveProperty('ended')
     h.engine.threadClosed({ source: 'gh', id: 'pr-7' }, 'merged', '2026-09-23T00:00:00Z')
     expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
     // A person's comment resumes it; its ready report ends it again as its own PR did, though the one it started from is open.
@@ -1073,6 +1079,21 @@ describe('ticket commands', () => {
     expect(h.repo.tickets.get(other)).not.toHaveProperty('ended')
     h.engine.threadClosed({ source: 'gh', id: 'pr-8' }, 'closed', '2026-09-23T00:01:00Z')
     expect(h.repo.tickets.get(other)!.ended).toMatchObject({ outcome: 'closed' })
+  })
+  it('keeps a ticket open on a close that arrives before its work was reported ready, and wakes it to verify', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-7' }, true)
+    // The merge lands while the worker's last word was progress: the original goal is not verified, so the ticket stays open.
+    h.engine.report(ticketId, { state: 'progress', summary: 'Two of the four views are reviewed.' })
+    h.engine.threadClosed({ source: 'gh', id: 'pr-7' }, 'merged', '2026-09-23T00:00:00Z')
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket).not.toHaveProperty('ended')
+    expect(ticket.follows).toEqual([expect.objectContaining({ thread: 'gh:pr-7', closed: expect.objectContaining({ outcome: 'merged' }) })])
+    expect(ticket.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining("that close is a milestone, not this ticket's goal met") })])
+    // Once the worker reports ready with its work covered, the milestone it missed ends the ticket.
+    h.engine.report(ticketId, { state: 'ready', summary: 'All four views reviewed.' })
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
   })
   it('stops following a Thread whose Subscription a person removes', () => {
     const h = harness()
@@ -1099,7 +1120,8 @@ describe('ticket commands', () => {
     expect(close('pr-9', 'closed', '2026-09-23T00:00:00Z')).toEqual([])
     expect(h.repo.tickets.get(ticketId)).toMatchObject({ follows: [{ thread: 'gh:pr-9', closed: { outcome: 'closed' } }, { thread: 'gh:pr-10' }] })
     expect(h.repo.tickets.get(ticketId)).not.toHaveProperty('ended')
-    // Its own closes too: it ends as that one did, when it did, once.
+    // Its own closes too: it ends as that one did, when it did, once — now that its work is reported ready.
+    h.engine.report(ticketId, { state: 'ready', summary: 'PR ready' })
     expect(close('pr-10', 'merged', '2026-09-23T00:00:01Z')).toEqual([ticketId])
     expect(h.repo.tickets.get(ticketId)).toMatchObject({ ended: { by: 'executor', outcome: 'merged', at: '2026-09-23T00:00:01.000Z' } })
     expect(close('pr-10', 'merged', '2026-09-23T00:00:01Z')).toEqual([])
@@ -1422,6 +1444,7 @@ describe('final review: close times', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!
     h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-1' }, true)
+    h.engine.report(ticketId, { state: 'ready', summary: 'PR ready' })
     h.tick(30)
     const before = h.repo.tickets.get(ticketId)!.updatedAt
     // GitHub gives whole seconds, and the PR merged before the ticket's last change.
@@ -1679,5 +1702,46 @@ describe('ignores from the card', () => {
     // Accepting an inferred candidate still takes an assessment's matched rules.
     h.engine.receive(trigger('5', { actor: guest })); h.engine.reevaluate('5'); h.pump()
     expect(() => h.engine.decide('5', { kind: 'accept', title: 'Fix', scope: 'small', reason: 'chat' })).toThrow(new UserError('notExplicit'))
+  })
+})
+
+describe('mis-stop recovery and succession', () => {
+  it('lifts a stop the same person made when that person writes again, and keeps the frozen done list', () => {
+    const h = harness()
+    h.engine.receive(trigger('1')); h.pump()
+    const decision = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Fix', scope: 'small', reason: 'requested', acknowledgement: 'ok', done_when: ['补上测试'] })
+    h.settle()
+    const ticketId = decision.ticketId!
+    h.engine.stopTicket(ticketId, '先停一下')
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ by: 'human', outcome: 'stopped' })
+    h.engine.receive(trigger('2')); h.pump()
+    h.engine.attach(ticketId, '2')
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket.ended).toBeUndefined()
+    expect(ticket.mandate.done_when).toEqual(['补上测试'])
+    expect(ticket.inputs.filter(input => input.kind === 'resumed')).toMatchObject([{ triggerId: '2', note: expect.stringContaining('lifts the stop') }])
+  })
+  it('does not let a bot lift the stop a person made', () => {
+    const h = harness()
+    const decision = accepted(h)
+    const ticketId = decision.ticketId!
+    h.engine.stopTicket(ticketId, 'stop')
+    h.engine.receive(trigger('2', { human: false })); h.pump()
+    expect(() => h.engine.attach(ticketId, '2')).toThrow(new UserError('ticketStopped'))
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ by: 'human' })
+  })
+  it('links the ticket that takes over a stopped ticket whose mandate the policy no longer holds', () => {
+    const h = harness()
+    // The stopped ticket and the new message share one Thread, so the successor takes the goal over.
+    const stopped = accepted(h).ticketId!
+    h.engine.stopTicket(stopped, 'stop')
+    h.setVersion('revoked')
+    h.engine.receive(trigger('2')); h.pump()
+    const before = new Set(h.repo.tickets.list().map(ticket => ticket.id))
+    h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Fix again', scope: 'small', reason: 'requested', acknowledgement: 'ok' })
+    h.settle()
+    const successor = h.repo.tickets.list().find(ticket => !before.has(ticket.id))!
+    expect(successor.supersedes).toBe(stopped)
+    expect(h.repo.tickets.get(stopped)!.supersededBy).toBe(successor.id)
   })
 })

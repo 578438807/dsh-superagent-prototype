@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection, ModelSelectionRef } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
+import type { WorkerRoute } from '../core/index.ts'
 
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<ModelSelection> {
@@ -25,6 +26,32 @@ const supersedesRoute = (events: readonly { type: string; data: unknown }[]): bo
   const selection = events.find(event => event.type === 'model/selection')
   const header = events.find(event => event.type === 'session/header')?.data as { parentSession?: string; fork?: string } | undefined
   return !header?.parentSession && !header?.fork && selection === events[0]
+}
+/**
+ * Keeps the effort of the route the step prepared when another listener rewrote it. Step preparation captures one selection
+ * object and the loop refuses a request that leaves its route — an effort included ("agent/request proposed reasoning effort
+ * … after step preparation fixed …"). A scheduler such as `dsh-thinking-levels` writes that captured object in
+ * `agent/pre-step`, which is how a configured `max` silently became `high`. This answer runs after every earlier listener,
+ * so it restores the step's own effort; it touches nothing when the payload selection is not on the route given.
+ */
+function guardStepEffort(agent: Agent, route: () => ModelSelection | undefined): () => void {
+  return agent.ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    const prepared = route()
+    if (prepared?.reasoningEffort === undefined) return decision
+    // `modelSelection` is the object step preparation captured; the published payload type does not name it yet.
+    const selection = (payload as { modelSelection?: ModelSelection }).modelSelection
+    if (selection === undefined || !sameRoute(selection, prepared)
+      || selection.reasoningEffort === prepared.reasoningEffort) return decision
+    selection.reasoningEffort = prepared.reasoningEffort
+    return decision
+  }, { prepend: true })
+}
+/** The route a Session holds, as a selection to guard: the last `model/selection` it took, else its request header. */
+function heldRoute(agent: Agent): ModelSelection | undefined {
+  const kept = runningRoute(agent)
+  return kept === undefined ? undefined : { provider: kept.provider, model: kept.model,
+    ...(kept.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(kept.reasoningEffort) }) }
 }
 /**
  * Routes a Session's steps onto the route the plugin selected for it. The host's selection hook answers for every Session
@@ -56,6 +83,7 @@ function useRoleModel(agent: Agent, seed: ModelSelection, route: ModelSelectionR
       return { ...others, provider: selected.provider, model: selected.model,
         ...(selected.reasoningEffort === undefined ? {} : { reasoningEffort: selected.reasoningEffort }) }
     }, { prepend: true }),
+    guardStepEffort(agent, () => route.assembled),
   ]
   return () => disposers.forEach(dispose => dispose())
 }
@@ -82,7 +110,11 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
     }
     selected = current
   }
-  if (!selected && (agent.session.requestHeader() || selection)) return
+  // A Session that already ran keeps its route, but a scheduler may still rewrite the effort of one of its steps.
+  if (!selected && (agent.session.requestHeader() || selection)) {
+    agent.ctx.effect(() => guardStepEffort(agent, () => heldRoute(agent)))
+    return
+  }
   if (!model) return
   if (!selected) {
     selected = await resolveRoleModel(ctx, model)
@@ -111,4 +143,24 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
     return () => disposers.forEach(dispose => dispose())
   })
   if (appended) await ctx.sessionPersistence.flush()
+}
+
+/**
+ * The route a Session is really running on: the last `model/selection` it took, else the route its request header records,
+ * and `undefined` when neither is readable. The host records this on the ticket (`ranOn`), so a model requirement is
+ * evidence read from the Session rather than a claim in a report.
+ */
+export function runningRoute(agent: Agent | undefined): WorkerRoute | undefined {
+  if (!agent) return undefined
+  try {
+    const events = agent.session.snapshotEvents() as readonly { type: string; data: unknown }[]
+    const selection = events.filter(event => event.type === 'model/selection').at(-1)?.data as ModelSelection | undefined
+    const route = selection ?? agent.session.requestHeader()?.config
+    if (!route) return undefined
+    const effort = route.reasoningEffort
+    return { provider: route.provider, model: route.model, ...(effort ? { reasoningEffort: String(effort) } : {}) }
+  } catch {
+    // A Session the host cannot read, such as one already disposed, says nothing about a route.
+    return undefined
+  }
 }

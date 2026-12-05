@@ -3,7 +3,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { idleReason } from '../src/app/acceptance.ts'
-import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { feishu, startRuntime, type Host, done } from './fixtures/host.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -64,7 +64,7 @@ it('fails a no_new_work report that gives no verifiable reason, judging it by ac
 
 it('still fails a ready report without the flag when its hard check fails, so existing behaviour is untouched', async () => {
   const { ticket, sessionId } = await gatedTicket(['file: proof.txt'])
-  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done, proof attached.' })
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done, proof attached.', completion: done() })
   expect(lastReport(ticket.id).state).toBe('failed')
   expect(h.runtime.store.ruleRuns.recent('gated', 5)[0]).toMatchObject({ hardPassed: false, noNewWork: false })
 })

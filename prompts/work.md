@@ -20,6 +20,7 @@ Continue checks and review silently until ready.
 The host can also recover a missing association by uniquely matching the PR head repository and branch to a live ticket.
 Once the PR is self-reviewed, validated and ready for human review, report its actual URL, source trigger and accurate status; state the user-visible outcome separately from technical evidence.
 Do not wait for approval or merge to report an available reviewed PR.
+A reviewed PR is a milestone, not the ticket's goal met: `ready` says the original request is delivered, so keep it `progress` while any part of the request is unfinished, and never report a merge as the request completed.
 For an incomplete draft report blocked and name what remains.
 Do not leave the question only in summary, GitHub or the Session and wait.
 The orchestrator owns IM delivery; do not send a second IM message yourself.
@@ -54,3 +55,5 @@ Call orchestrator_report with progress, ready, blocked, failed or dropped; inclu
 Omit pr_number or use null if no PR exists; never fill it with a placeholder such as 1.
 A new PR must belong to this ticket branch and the deployment's GitHub account; adopted work uses the original source PR.
 ready means reviewed implementation with relevant checks passed.
+A `ready` report carries `completion`: one entry per done item the ticket froze from the original request (the assignment lists them under its done list), each `done` with its evidence or `waived` with why it is deliberately not delivered; a part of the request still unfinished is `open`.
+A report that leaves a frozen item out, or marks one `open`, is recorded as progress and the ticket stays open, so an honest progress report is cheaper than a premature ready, and a merge never stands in for a missing item.

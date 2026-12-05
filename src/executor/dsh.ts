@@ -120,15 +120,22 @@ export function ruleTerms(rule: Rule): string {
  * and only stop when a red line would be crossed or a public interface / product decision must change. Without a rule contract,
  * restricts authorization to small internal changes within the rule scope. Returns `''` for explicit requests.
  */
-export function mandateInstructions(mandate: Pick<Mandate, 'strength'>, rule?: Rule): string {
-  if (mandate.strength !== 'inferred') return ''
+export function mandateInstructions(mandate: Pick<Mandate, 'strength' | 'done_when'>, rule?: Rule): string {
+  // The ticket's done list is frozen from the original request, so the worker reports against it rather than against the
+  // part it finished: a merged pull request is a milestone, and only a covered item is done.
+  const done = mandate.done_when?.length
+    ? '\n\nThe ticket\'s done list, frozen from the original request; a ready report carries one `completion` entry for each item:'
+      + mandate.done_when.map(item => `\n- ${item}`).join('')
+      + '\nGive `done` with its evidence per item, `waived` with why it is deliberately not delivered, or `open` while it is unfinished; any open or missing item keeps the report progress and the ticket open.'
+    : ''
+  if (mandate.strength !== 'inferred') return done
   const terms = rule ? ruleTerms(rule) : ''
   if (rule && rule.objective) return 'Your authorization is that rule objective plus its red lines; stay inside them. '
     + 'The ticket objective and acceptance criteria define done — the listed steps are a reference, not a required order. '
-    + 'If a red line would be crossed, or a public interface or product decision must change, say so in a blocked report.' + (terms ? '\n\n' + terms : '')
+    + 'If a red line would be crossed, or a public interface or product decision must change, say so in a blocked report.' + (terms ? '\n\n' + terms : '') + done
   return 'This ticket has limited proactive authorization. Independently verify that it is a small change '
     + 'internal to one module within the accepted rule scope. If it requires public-interface or behavior changes, new interaction, product '
-    + 'decisions or clarification, stop and report dropped; do not expand scope.'
+    + 'decisions or clarification, stop and report dropped; do not expand scope.' + done
 }
 /** Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, and assignment text. */
 export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, settings: Settings,
