@@ -1044,19 +1044,23 @@ describe('feishu event consumer', () => {
    * and `flaky` exits after its first ready. It records each run and the PID of the latest.
    */
   function cli(mode: 'never' | 'warn' | 'ready' | 'flaky' | 'events' | 'late'): string {
-    const path = join(dir, 'lark-bot')
-    writeFileSync(path, `#!/bin/sh
-  [ "$1" = event ] || { echo '{"ok":true,"data":{}}'; exit 0; }
-  n=$(cat '${dir}/runs' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '${dir}/runs'; echo $$ > '${dir}/pid'
-  case ${mode} in
-    never) exec sleep 60 ;;
-    warn) echo '[event] ready' >&2; echo 'WARN the connection was reset' >&2; exec sleep 60 ;;
-    ready) echo '[event] ready' >&2; exec sleep 60 ;;
-    flaky) echo '[event] ready' >&2; [ "$n" -gt 1 ] && exec sleep 60; exit 1 ;;
-    events) echo '[event] ready' >&2; cat '${dir}/events'; touch '${dir}/printed'; exec sleep 60 ;;
-    late) echo '[event] ready' >&2; sleep 1; cat '${dir}/events'; touch '${dir}/printed'; exec sleep 60 ;;
-  esac
-  `, { mode: 0o755 })
+    const path = join(dir, 'lark-bot.cjs')
+    writeFileSync(path, `
+const fs = require('node:fs')
+if (process.argv[2] !== 'event') { console.log('{"ok":true,"data":{}}'); process.exit(0) }
+const n = (fs.existsSync(__dirname + '/runs') ? Number(fs.readFileSync(__dirname + '/runs', 'utf8')) : 0) + 1
+fs.writeFileSync(__dirname + '/runs', String(n)); fs.writeFileSync(__dirname + '/pid', String(process.pid))
+const ready = () => console.error('[event] ready')
+const hold = () => setInterval(() => {}, 1000)
+switch (${JSON.stringify(mode)}) {
+  case 'never': hold(); break
+  case 'warn': ready(); console.error('WARN the connection was reset'); hold(); break
+  case 'ready': ready(); hold(); break
+  case 'flaky': ready(); if (n > 1) hold(); else process.exit(1); break
+  case 'events': ready(); fs.writeSync(1, fs.readFileSync(__dirname + '/events', 'utf8')); fs.writeFileSync(__dirname + '/printed', ''); hold(); break
+  case 'late': ready(); setTimeout(() => { fs.writeSync(1, fs.readFileSync(__dirname + '/events', 'utf8')); fs.writeFileSync(__dirname + '/printed', '') }, 1000); hold(); break
+}
+`)
     return path
   }
   const runs = () => existsSync(join(dir, 'runs')) ? Number(readFileSync(join(dir, 'runs'), 'utf8')) : 0

@@ -14,6 +14,7 @@ import { relatedTickets } from './cards.ts'
 import { textPage } from './context.ts'
 import { AcknowledgementSchema } from './tools/tool.ts'
 import type { Effects } from './effects.ts'
+import { CAPABILITY_TOOLS } from '../core/capabilities.ts'
 
 /** Schema for a short lowercase kebab-case English ticket worktree name (1–4 words, at most 32 characters). */
 export const WorktreeNameSchema = z.string().max(32).regex(/^[a-z]+(?:-[a-z0-9]+){0,3}$/, 'Use 1–4 short English words in lowercase kebab-case, at most 32 characters').describe('Meaningful short English ticket name, e.g. fix-plan-color. Translate Chinese titles into English; no Chinese, pinyin or generic ticket names. 1–4 lowercase words in kebab-case, at most 32 characters.')
@@ -37,6 +38,7 @@ export const AssessmentSchema = z.object({
   intent_evidence: z.string().trim().min(1).max(700).nullish().describe('For acceptance: the quotes that establish the three facts.'),
   acknowledgement: AcknowledgementSchema.nullish().describe('For acceptance: one sentence in the source language, posted as a reply to the trigger; omit only when a matched rule asks for silence.'),
   reason: z.string().min(1).max(500),
+  tools: z.array(z.string().trim().min(1).max(60)).max(8).optional().describe('Only for acceptance: the worker tools or capabilities this request needs, chosen after reading resource=tools. Omit to keep the worker baseline.'),
 }).strict().refine(value => value.decision !== 'accept' || !directionAllowed(value.direction) || !value.rule_assessments.some(rule => rule.matched)
   || !!value.worktree_name, { message: 'Accepted work requires a short English worktree_name', path: ['worktree_name'] })
 
@@ -73,7 +75,7 @@ export interface AssessorHost {
 /** Schema for bounded context or repository read requests during an active evaluation (`orchestrator_eval_read`). */
 export const EvalReadSchema = z.object({
   trigger_id: z.string().min(1).describe('Original candidate ID returned by orchestrator_eval; every reference is scoped to this trigger.'),
-  resource: z.enum(['message', 'root', 'parent', 'thread', 'file', 'directory', 'image']),
+  resource: z.enum(['message', 'root', 'parent', 'thread', 'file', 'directory', 'image', 'tools']),
   path: z.string().optional().describe('Repository-relative path, only for file/directory.'),
   message_id: z.string().optional().describe('Only for message: omit for the trigger, or the id of a window message or stub.'),
   cursor: z.string().optional().describe('Only for thread: omit on the first page, then the next_cursor of the window or the cursor of next_read. Never a thread or message ID.'),
@@ -269,6 +271,9 @@ export class MasterAssessor implements Assessor {
         const next = result.next ? { trigger_id: trigger.id, resource: 'thread', cursor: result.next } : null
         body = JSON.stringify({ images: references, next_read: next, ...result.body })
       }
+      else if (read.resource === 'tools') body = JSON.stringify({ capabilities: CAPABILITY_TOOLS,
+        tools: agent.ctx.tools.schemas().map(schema => ({ name: schema.name, description: schema.description })),
+        note: 'Declare only what the request needs. The worker receives it only if the profile actually has the tool.' })
       else {
         body = await readRepositoryPath(commands, read.path!, read.resource === 'directory' ? 'directory' : 'file')
       }

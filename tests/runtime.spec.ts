@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { delimiter, join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
@@ -34,6 +34,25 @@ import { overview } from '../src/app/views/overview.ts'
 import { preview, readable } from '../src/app/views/text.ts'
 import { decisionList, search, threadDetail, threadList } from '../src/app/views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
+
+const windows = process.platform === 'win32'
+/** The shim filename dsh-superagent writes on this platform (src/infra/environment.ts): a batch file on Windows. */
+const shim = (bin: string, name: string): string => join(bin, windows ? `${name}.cmd` : name)
+const shimNames = (names: string[]): string[] => windows ? names.map(name => `${name}.cmd`) : names
+/** The shell prepareDirectory runs a prepare command through on this platform (src/executor/dsh.ts). */
+const PREPARE_SHELL = windows ? 'cmd.exe' : 'sh'
+const prepareArgv = (body: string): string[] => windows ? ['cmd.exe', '/d', '/s', '/c', body] : ['sh', '-c', body]
+const prepareKey = (body: string): string => prepareArgv(body).join(' ')
+/** The gitconfig value quoting src/infra/environment.ts's gitQuote applies: double backslashes and quotes, wrap in quotes. */
+const gitConfigQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
+/**
+ * A host started by dsh-superagent exports its worker git environment to every child, this test process included.
+ * These tests assert the values setup applies and restores, so detach from the ambient values for the whole file.
+ */
+const ambientEnvironment = Object.fromEntries(['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_ASKPASS', 'GH_CONFIG_DIR',
+  'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'].map(name => [name, process.env[name]]))
+for (const name of Object.keys(ambientEnvironment)) delete process.env[name]
+afterAll(() => { for (const [name, value] of Object.entries(ambientEnvironment)) if (value !== undefined) process.env[name] = value })
 
 let runtime: Runtime
 const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
@@ -130,7 +149,9 @@ const worktreeName = 'fix-regression'
 /** The MCP tools the fixture's profile gives every Session, which a Session must keep: as mcp-client names codegraph's one tool. */
 const MCP_TOOLS = ['mcp__codegraph__codegraph_explore']
 /** The memory plugin's tools, as dsh-mnemon registers them globally: a second class of plugin tool, under a prefix of its own. */
-const MNEMON_TOOLS = ['mnemon_recall', 'mnemon_remember', 'mnemon_status', 'mnemon_memory_bodies', 'mnemon_view_route', 'mnemon_document_search']
+const MNEMON_TOOLS = ['mnemon_recall', 'mnemon_related', 'mnemon_remember', 'mnemon_status', 'mnemon_memory_bodies', 'mnemon_view_route', 'mnemon_document_search']
+/** The orchestrator reads history and follows recall evidence; the worker also records, traverses graphs and inspects health. */
+const ROUTER_MNEMON_TOOLS = ['mnemon_recall', 'mnemon_related', 'mnemon_view_route', 'mnemon_document_search']
 /**
  * What a context plugin such as billion-context registers globally: without them on the wire it sees no compress surface.
  */
@@ -148,11 +169,11 @@ async function route(item: Record<string, unknown>): Promise<Record<string, unkn
   if (results[0]!.refused) throw new Error(String(results[0]!.refused))
   return results[0]!
 }
-async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归')) {
+async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归'), declaredTools?: string[]) {
   await receive(trigger)
   expect(relays(runtime.masterId).some(item => item.trigger_id === trigger.id)).toBe(true)
   const result = await route({ kind: 'accept', trigger_id: trigger.id, title: '修复回归',
-    worktree_name: worktreeName, acknowledgement: '收到，修复回归。', done_when: ['修复回归'] })
+    worktree_name: worktreeName, acknowledgement: '收到，修复回归。', done_when: ['修复回归'], ...(declaredTools ? { tools: declaredTools } : {}) })
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
   return { trigger, ticket, sessionId: `worker-${ticket.id}` }
 }
@@ -1017,27 +1038,27 @@ it('runs setup again while the Feishu bot check failed, and restores the process
   await broken.ready
   expect(broken.setupProblem).toMatchObject({ place: 'deployment', code: 'gitTooOld' })
   expect(process.env.GIT_CONFIG_GLOBAL).toBeUndefined()
-  expect(process.env.PATH?.split(':')).not.toContain(join(directory, 'worker-bin'))
+  expect(process.env.PATH?.split(delimiter)).not.toContain(join(directory, 'worker-bin'))
 })
 
 it('writes worker shims and the agent environment from the configuration only, and restores the environment on stop', async () => {
   const bin = join(directory, 'worker-bin')
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli'])
-  expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain(`exec '${BOT()}'`)
+  expect(readdirSync(bin).sort()).toEqual(shimNames(['gh', 'lark-cli']))
+  expect(readFileSync(shim(bin, 'lark-cli'), 'utf8')).toContain(windows ? `"${BOT()}" %*` : `exec '${BOT()}'`)
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, blockedCommands: ['personal-gh'] } })
   const next = await restart({}, { feishu: null })
   await next.ready
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli', 'personal-gh'])
-  expect(readFileSync(join(bin, 'personal-gh'), 'utf8')).toContain('personal-gh is blocked in this installation; use gh, which acts as agent-bot.')
-  expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain('lark-cli is unavailable: this installation has no Feishu bot.')
-  expect(readFileSync(join(bin, 'gh'), 'utf8')).toContain(`exec '${AGENT()}'`)
-  expect(readFileSync(workerGitConfig(directory), 'utf8')).toContain(`[credential "https://github.com"]\n\thelper = "${credentialHelper(AGENT())}"`)
+  expect(readdirSync(bin).sort()).toEqual(shimNames(['gh', 'lark-cli', 'personal-gh']))
+  expect(readFileSync(shim(bin, 'personal-gh'), 'utf8')).toContain('personal-gh is blocked in this installation; use gh, which acts as agent-bot.')
+  expect(readFileSync(shim(bin, 'lark-cli'), 'utf8')).toContain('lark-cli is unavailable: this installation has no Feishu bot.')
+  expect(readFileSync(shim(bin, 'gh'), 'utf8')).toContain(windows ? `"${AGENT()}" %*` : `exec '${AGENT()}'`)
+  expect(readFileSync(workerGitConfig(directory), 'utf8')).toContain(`[credential "https://github.com"]\n\thelper = ${gitConfigQuote(credentialHelper(AGENT()))}`)
   expect(process.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_CONFIG_NOSYSTEM: '1' })
   expect(process.env.GIT_AUTHOR_NAME).toBeUndefined()
-  expect(process.env.PATH?.split(':')[0]).toBe(bin)
+  expect(process.env.PATH?.split(delimiter)[0]).toBe(bin)
   await next.stop()
   expect(process.env.GIT_CONFIG_GLOBAL).toBeUndefined()
-  expect(process.env.PATH?.split(':')).not.toContain(bin)
+  expect(process.env.PATH?.split(delimiter)).not.toContain(bin)
 })
 
 it('waits for setup when the shim directory holds a file dsh-superagent did not write, and leaves the file alone', async () => {
@@ -1054,9 +1075,9 @@ it('rewrites the blocked-command shims when the Executor settings change them, w
   const bin = join(directory, 'worker-bin')
   const save = (blockedCommands: string[]) => runtime.settings.save('executor', { ...runtime.store.settings().executor, blockedCommands }, runtime.store.blockRevision('executor'), 'panel')
   expect(await save(['personal-gh'])).toMatchObject({ saved: true, restarting: false })
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli', 'personal-gh'])
+  expect(readdirSync(bin).sort()).toEqual(shimNames(['gh', 'lark-cli', 'personal-gh']))
   await save([])
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli'])
+  expect(readdirSync(bin).sort()).toEqual(shimNames(['gh', 'lark-cli']))
   // The commands workers need cannot be blocked.
   await expect(save(['gh'])).rejects.toThrow()
   expect(restarts).not.toHaveBeenCalled()
@@ -1103,14 +1124,15 @@ it('lets a worker read the prompt version it works under and the ones it worked 
 })
 
 it('passes team text with template braces to every Session literally, without reading them as prompt variables', async () => {
-  const delivery = 'Pin the build to ${{ github.sha }}; keep {{x}} as written.'
+  const braces = 'Pin the build to ${{ github.sha }}; keep {{x}} as written.'
   const current = runtime.prompts.current()
-  runtime.prompts.save({ ...current.config, delivery }, current.revision, 'panel')
+  // TEAM_ROLES (src/app/prompts.ts) shares communication with every role and gives delivery to the worker alone.
+  runtime.prompts.save({ ...current.config, communication: braces, delivery: braces }, current.revision, 'panel')
   const { sessionId } = await acceptedTicket()
   for (const id of [runtime.masterId, sessionId]) {
     const section = sections.get(id)!
     const text = renderPrompt({ sections: [{ name: section.name, text: section.text({}), interpolate: section.interpolate }], contexts: [], tools: [], variables: {} })
-    expect(text).toContain(delivery)
+    expect(text).toContain(braces)
   }
 })
 
@@ -1128,17 +1150,17 @@ it('leaves auto-merge to the delivery requirements, with the agent\'s own gh and
 
 it('runs the prepare command once for a new ticket, under the execution root with the ticket\'s environment, and fails the ticket with its output', async () => {
   const prepare = (command: string) => runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: command } })
-  const runs = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; cwd: string; env?: Record<string, string> }).filter(spec => spec.argv[0] === 'sh')
+  const runs = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; cwd: string; env?: Record<string, string> }).filter(spec => spec.argv[0] === PREPARE_SHELL)
   prepare('git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$DSH_SUPERAGENT_NAME"')
   const { ticket } = await acceptedTicket()
-  expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$DSH_SUPERAGENT_NAME"'], cwd: join(directory, 'work'),
+  expect(runs()).toEqual([expect.objectContaining({ argv: prepareArgv('git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$DSH_SUPERAGENT_NAME"'), cwd: join(directory, 'work'),
     env: expect.objectContaining({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_FEISHU_CHAT: CHAT }) })])
   // A retry reuses the prepared directory.
   await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'offline' })
   await runtime.engine.retryTicket(ticket.id)
   await runtime.idle()
   expect(runs()).toHaveLength(1)
-  answers['sh -c exit 3'] = new Error('fatal: no such clone')
+  answers[prepareKey('exit 3')] = new Error('fatal: no such clone')
   prepare('exit 3')
   const failed = await acceptedTicket(feishu('9', '@bot 修一下标题'))
   await runtime.idle()
@@ -1156,7 +1178,7 @@ it('counts a ticket whose directory the host prepared before prepare commands ex
   subprocess.spawn.mockClear()
   await runtime.engine.retryTicket(ticket.id)
   await runtime.idle()
-  expect(subprocess.spawn.mock.calls.some(([spec]) => spec.argv[0] === 'sh')).toBe(false)
+  expect(subprocess.spawn.mock.calls.some(([spec]) => spec.argv[0] === PREPARE_SHELL)).toBe(false)
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running')
 })
 
@@ -1618,8 +1640,8 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   expect(guards.get(sessionId)!()).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
-  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
-    ...MCP_TOOLS, ...MNEMON_TOOLS] }])
+  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
+    ...ROUTER_MNEMON_TOOLS] }])
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
   // the worker slots, reach other Sessions or edit documents, whenever they were registered.
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill',
@@ -1647,8 +1669,8 @@ it('gives an Executor Session the context-management tools a context plugin regi
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search',
     'skill', ...CONTEXT_TOOL_NAMES, ...MCP_TOOLS, ...MNEMON_TOOLS] }])
   // The main Session keeps the same six, after the tools it already had: its set is the one the change left untouched.
-  expect(restricts.get(runtime.masterId)!.at(-1)).toEqual({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
-    'compress', 'decompress', 'search_context', 'acp_status', 'acp_cache', 'acp_read_original_image', ...MCP_TOOLS, ...MNEMON_TOOLS] })
+  expect(restricts.get(runtime.masterId)!.at(-1)).toEqual({ allow: ['bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
+    'compress', 'decompress', 'search_context', 'acp_status', 'acp_cache', 'acp_read_original_image', ...ROUTER_MNEMON_TOOLS] })
 })
 
 it('skips a context-management tool the profile does not register, without failing the restriction', async () => {
@@ -1661,32 +1683,42 @@ it('skips a context-management tool the profile does not register, without faili
   expect(main.filter(name => CONTEXT_TOOL_NAMES.includes(name))).toEqual([])
 })
 
-it('adds an MCP server\'s tools to a Session that was already restricted when the server registers them', async () => {
+it('allows declared BrowserSkill tools after its skill lazily registers them, without claiming they are callable first', async () => {
+  const { sessionId } = await acceptedTicket(feishu('1', '@bot 验收浏览器技能'), ['browser-skill'])
+  const tools = ['bsk_assist', 'bsk_inspect', 'bsk_interact', 'bsk_page', 'bsk_session', 'bsk_tabs']
+  expect((restricts.get(sessionId)!.at(-1) as { allow: string[] }).allow.filter(name => name.startsWith('bsk_'))).toEqual([])
+  const prompt = sections.get(sessionId)!.text({})
+  expect(prompt).toContain('call skill({ name: "browser-skill" }) before using bsk_* tools')
+  expect(prompt).not.toContain('and you run with')
+  // This is what BrowserSkill's tools/post-execute hook does after skill({name:'browser-skill'}).
+  inheritedTools.push(...tools)
+  await (runtime as unknown as { ctx: Context }).ctx.parallel('tools/change')
+  expect((restricts.get(sessionId)!.at(-1) as { allow: string[] }).allow).toEqual(expect.arrayContaining(tools))
+})
+
+it('adds a new MCP tool to the worker only, leaving the router without implementation schemas', async () => {
   const { sessionId } = await acceptedTicket()
   // A server started after the Session was decorated registers its tools globally, under names no allowlist names in advance.
   inheritedTools.push('mcp__filesystem__read_file')
   await (runtime as unknown as { ctx: Context }).ctx.parallel('tools/change')
   expect(restricts.get(sessionId)!.at(-1)).toEqual({ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill',
     ...MCP_TOOLS, ...MNEMON_TOOLS, 'mcp__filesystem__read_file'] })
-  expect(restricts.get(runtime.masterId)!.at(-1)).toEqual({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
-    ...MCP_TOOLS, ...MNEMON_TOOLS, 'mcp__filesystem__read_file'] })
+  expect(restricts.get(runtime.masterId)!.at(-1)).toEqual({ allow: ['bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
+    ...ROUTER_MNEMON_TOOLS] })
   // The change its own restriction announces must not register another one.
   await (runtime as unknown as { ctx: Context }).ctx.parallel('tools/change')
   expect(restricts.get(sessionId)).toHaveLength(2)
 })
 
-it('gives both Sessions the memory tools a plugin registers after they existed, which no allowlist names', async () => {
-  // The ticket's own case: the profile's memory plugin registered its tools globally, and neither allowlist named one, so
-  // both Sessions saw none of them and no worker ever recorded or recalled anything.
+it('adds a new memory tool only to the role that needs its read or write capability', async () => {
   const { sessionId } = await acceptedTicket()
-  inheritedTools.push('mnemon_memory_bodies', 'mnemon_view_route')
+  inheritedTools.push('mnemon_subagent_result', 'mnemon_view_action')
   await (runtime as unknown as { ctx: Context }).ctx.parallel('tools/change')
-  for (const id of [runtime.masterId, sessionId]) {
-    const allow = (restricts.get(id)!.at(-1) as { allow: string[] }).allow
-    expect(allow, `${id} allow`).toEqual(expect.arrayContaining(['mnemon_memory_bodies', 'mnemon_view_route']))
-    // The class is allowed whole, so a tool the plugin adds next time needs no edit to this repository.
-    expect(allow.filter(name => name.startsWith('mnemon_'))).toHaveLength(MNEMON_TOOLS.length + 2)
-  }
+  const worker = (restricts.get(sessionId)!.at(-1) as { allow: string[] }).allow
+  expect(worker).toEqual(expect.arrayContaining(['mnemon_subagent_result', 'mnemon_view_action']))
+  expect(worker.filter(name => name.startsWith('mnemon_'))).toHaveLength(MNEMON_TOOLS.length + 2)
+  expect((restricts.get(runtime.masterId)!.at(-1) as { allow: string[] }).allow).toEqual([
+    'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', ...ROUTER_MNEMON_TOOLS])
 })
 
 it('drops a plugin tool the registry still lists but no longer provides, rather than failing the restriction', async () => {
@@ -1699,8 +1731,8 @@ it('drops a plugin tool the registry still lists but no longer provides, rather 
   for (const id of [runtime.masterId, sessionId]) {
     const allow = (restricts.get(id)!.at(-1) as { allow: string[] }).allow
     expect(allow, `${id} allow`).not.toContain('mnemon_recall')
-    expect(allow, `${id} allow`).toEqual(expect.arrayContaining(['mnemon_remember', 'mnemon_status']))
   }
+  expect((restricts.get(sessionId)!.at(-1) as { allow: string[] }).allow).toEqual(expect.arrayContaining(['mnemon_remember', 'mnemon_status']))
 })
 
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
@@ -1734,16 +1766,16 @@ it('runs a launch that fails for a passing reason again on the launch backoff th
     controller.resolveAgent.mockImplementation(original)
   }
   // A prepare command whose output names a passing failure is not run again on its own.
-  const runs = () => subprocess.spawn.mock.calls.filter(([spec]) => (spec as { argv: string[] }).argv[0] === 'sh').length
+  const runs = () => subprocess.spawn.mock.calls.filter(([spec]) => (spec as { argv: string[] }).argv[0] === PREPARE_SHELL).length
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: 'exit 3' } })
-  answers['sh -c exit 3'] = new Error('fatal: unable to access: The requested URL returned error: 503')
+  answers[prepareKey('exit 3')] = new Error('fatal: unable to access: The requested URL returned error: 503')
   const before = runs()
   const prepared = await acceptedTicket(feishu('40', '@bot 修 prepare', { root_id: undefined }))
   await runtime.idle()
   expect(runtime.store.tickets.get(prepared.ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('503') })
   expect(runs()).toBe(before + 1)
   // A retry runs the prepare command again, for the directory it left empty was removed; resuming relaunches no failed launch.
-  delete answers['sh -c exit 3']
+  delete answers[prepareKey('exit 3')]
   runtime.executor.resume()
   await runtime.idle()
   expect(runs()).toBe(before + 1)
@@ -1755,12 +1787,12 @@ it('runs a launch that fails for a passing reason again on the launch backoff th
 
 it('launches a queued Assignment once when the host resumes, and gives a failed launch\'s slot back', async () => {
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, maxWorkers: 1, prepare: 'exit 3' } })
-  answers['sh -c exit 3'] = new Error('fatal: no such clone')
+  answers[prepareKey('exit 3')] = new Error('fatal: no such clone')
   const failed = await acceptedTicket(feishu('50', '@bot 修 一', { root_id: undefined }))
   await runtime.idle()
   expect(runtime.store.tickets.get(failed.ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed' })
   // The failed launch holds no slot: the next ticket launches in the only one.
-  delete answers['sh -c exit 3']
+  delete answers[prepareKey('exit 3')]
   const next = await acceptedTicket(feishu('51', '@bot 修 二', { root_id: undefined }))
   await runtime.idle()
   expect(runtime.store.tickets.get(next.ticket.id)!.assignments.at(-1)).toMatchObject({ state: 'running' })
