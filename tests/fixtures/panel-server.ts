@@ -112,6 +112,8 @@ export interface PanelServer {
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
   /** The orchestrator Session's context longevity; a test overrides it to show a Session near its over-alert line. */
   context: ContextLifespanView
+  /** The schedule's heartbeat entry as the overview view reports it; undefined when no Source publishes one. */
+  schedule?: Health | undefined
 }
 export let server: PanelServer
 
@@ -205,6 +207,7 @@ const overviewView = (): ApiResponse<'GET overview'> => {
     stalled: [],
     flow: { received: 12, filtered: 2, triggers: 10, judged: 5, accepted: 1, evaluating: 0,
       dropped: server.dropped.filter(item => item.dropped.at >= dayAgo()).length },
+    schedule: server.schedule,
     policyVersion: 'abcdef1234567890',
   }
 }
@@ -255,6 +258,8 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    // No schedule heartbeat by default: a Source that is not configured has nothing to say, and the fields that need one set it.
+    schedule: undefined as Health | undefined,
     // A Session well below its over-alert line, with a measured slope, so the panel shows every number it can.
     context: { ok: true, session: 'master', model: 'deepseek-v4.1-flash', measured: 'usage', window: 900_000, warnLine: 630_000,
       foldStep: 30_000, sessionTokens: 225_379, sentTokens: 201_450, growth: 674, roomToWarn: 404_621, roomToWindow: 674_621,

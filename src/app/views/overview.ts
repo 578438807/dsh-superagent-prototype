@@ -3,6 +3,7 @@ import { reasonText, ticketStage, type Decision, type Thread } from '../../core/
 import type { Health } from '../../sources/host.ts'
 import type { SetupProblem } from '../../setup.ts'
 import { anyoneAllowed } from '../../policy.ts'
+import { BEAT } from '../../sources/cron.ts'
 import type { Store } from '../store.ts'
 import { awaitingEval, dayAgo, newestFirst, ownersOf, snapshot, threadSummary, type ViewHost } from './records.ts'
 import { sourceHealth, type HealthMap } from './sources.ts'
@@ -80,6 +81,9 @@ export function overview(host: ViewHost, health: HealthMap, policyVersionValue: 
     stalled,
     flow: { received, filtered, triggers: received - filtered, judged: judgement.judged, accepted: judgement.accepted,
       evaluating: evaluating.length, dropped: store.read.droppedSince(since) },
+    // The schedule's own heartbeat, repeated here so "0 executing" always comes with the answer to "when does anything
+    // run next" — the counts alone left a schedule waiting for its slot looking exactly like a stopped system.
+    schedule: health[BEAT],
     policyVersion: policyVersionValue,
   }
 }

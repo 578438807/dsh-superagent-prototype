@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
-import { calendarFor, fire, inspectSlot, localDate, nextDue, nextFire, productsFingerprint, productsIdle, reconcile, stampFree, tradeDay, loopStep } from '../src/sources/cron.ts'
+import { calendarFor, fire, inspectSlot, localDate, nextDue, nextFire, productsFingerprint, productsIdle, reconcile, stampFree, tradeDay, loopStep, standing, tick, BEAT } from '../src/sources/cron.ts'
 import type { CronJob } from '../src/sources/cron.ts'
 import { key } from '../src/core/index.ts'
 import type { SourceContext } from '../src/sources/host.ts'
@@ -436,6 +436,40 @@ it('reads the trading calendar the business scripts write, not a private copy', 
     // Past the calendar horizon the weekday rule answers, so a fresh day is not blocked by a not-yet-written bar.
     expect(calendar.trading('2026-12-07')).toBe(true)
   } finally { await rm(repo, { recursive: true, force: true }) }
+})
+
+// Between slots the schedule used to publish nothing at all, so "waiting for 23:40" and "stopped" looked identical.
+it('says what it is waiting for on a tick that starts nothing', async () => {
+  const reports: { entry: string; health: { state?: string; code?: string; values?: Record<string, string>; at?: string } }[] = []
+  const ctx = {
+    state: { get: () => undefined, set: () => {} },
+    triggers: { get: () => undefined },
+    tickets: { open: () => [], get: () => undefined, stop: () => {} },
+    receive: async () => 'stored',
+    threads: { describe: () => {} },
+    report: (entry: string, health: unknown) => { reports.push({ entry, health: health as never }) },
+  } as unknown as SourceContext
+  const at = new Date('2026-11-16T10:00:00+08:00')
+  await tick(ctx, { repo: '', jobs: [loop()] }, at)
+  expect(reports.filter(item => item.entry === BEAT).at(-1)?.health).toMatchObject({ state: 'ready', code: 'standing',
+    at: at.toISOString(), values: { next: 'daily-learn 2026-11-16 23:20' } })
+})
+
+// A window that is open and still held must say which and why: the clock explains a closed window, nothing explains this.
+it('names the open window and what holds its next round', async () => {
+  const window = new Date('2026-11-16T01:00:00+08:00')
+  expect(standing({ repo: '', jobs: [loop()] }, window, ['daily-learn: round 3 is not judged yet'])).toMatchObject({ state: 'ready',
+    code: 'standingHeld', at: window.toISOString(), values: { window: 'daily-learn', held: 'daily-learn: round 3 is not judged yet' } })
+  const ctx = {
+    state: { get: () => undefined, set: () => {} },
+    triggers: { get: () => ({ at: '2026-11-16T00:30:00.000Z', meta: { job: 'daily-learn' } }) },
+    tickets: { open: () => [{ id: 't1', origin: { triggerIds: ['x'] } }], get: () => undefined, stop: () => {} },
+    receive: async () => 'stored',
+    threads: { describe: () => {} },
+    report: () => {},
+  } as unknown as SourceContext
+  expect(await loopStep(ctx, '', loop(), window)).toBe('1 ticket still running from the last round')
+  expect(await loopStep(ctx, '', loop(), new Date('2026-11-16T10:00:00+08:00'))).toBeUndefined()
 })
 
 it('refuses to guess trading days from a calendar that stopped being refreshed', async () => {

@@ -13,13 +13,15 @@ import { readFile, readdir } from 'node:fs/promises'
 import { gunzipSync } from 'node:zlib'
 import { join } from 'node:path'
 import { key } from '../core/index.ts'
-import { health, sourceContext, type SourceContext } from './host.ts'
+import { health, sourceContext, type Health, type SourceContext } from './host.ts'
 import { KV } from '../kv.ts'
 import { pause } from './poll.ts'
 import type { SourceKind } from './kind.ts'
 import { z } from 'zod'
 
 const SOURCE = 'cron'
+/** The health entry that states what the schedule is doing now: refreshed every tick, so a quiet schedule still proves itself alive. */
+export const BEAT = 'beat'
 /** Asia/Shanghai has no DST, so a fixed offset keeps the schedule independent of the machine's time zone. */
 const OFFSET = 8 * 3600_000
 /** Longest a schedule may wait for its next fire before it is reported as unusable. */
@@ -103,7 +105,8 @@ export const cronKind: SourceKind<CronConfig> = {
   ],
   // A cron fire is a machine request; `row` names the admission-table row that admits it.
   scope: () => ({ listened: true, observed: false, row: 'cron' }),
-  health: [SOURCE],
+  // `cron` carries what fired or went wrong; `beat` carries what the schedule is doing right now, refreshed every tick.
+  health: [SOURCE, BEAT],
   policy: {
     schema: z.object({ allowed: z.array(z.object({ id: z.string() }).strict()).default([{ id: 'cron' }]) }).strict(),
     fields: [{ key: 'allowed', type: 'rows', label: { zh: '能发起工作的来源', en: 'Sources that may originate work' },
@@ -621,9 +624,14 @@ function stalled(ctx: SourceContext, job: CronJob, at: Date): string[] {
 }
 
 /** One loop decision: stop stalled or overrunning tickets, then open the next round once the previous finished. */
-export async function loopStep(ctx: SourceContext, repo: string, job: CronJob, at: Date): Promise<void> {
+/**
+ * One tick of a loop job: opens the next round, or returns the reason it held this tick. An empty reason means the clock
+ * explains it (the window is shut), and a reason means the window is open and something else stopped the round — the one
+ * distinction a schedule must be able to state, because both look like "nothing is running".
+ */
+export async function loopStep(ctx: SourceContext, repo: string, job: CronJob, at: Date): Promise<string | undefined> {
   const window = job.window
-  if (!window || !job.loop) return
+  if (!window || !job.loop) return undefined
   const day = loopDay(window, at)
   const calendar = job.onlyTradingDays ? await calendarFor(repo, at) : undefined
   if (calendar?.problem) {
@@ -649,10 +657,10 @@ export async function loopStep(ctx: SourceContext, repo: string, job: CronJob, a
     ctx.report(SOURCE, health('error', 'stalled', { job: job.job, day, count: String(dead.length), minutes: String(job.stallMinutes) }))
   }
   const live = open.filter(id => !concluded(ctx, id) && !dead.includes(id))
-  if (live.length > 0) return
+  if (live.length > 0) return `${live.length} ticket${live.length === 1 ? '' : 's'} still running from the last round`
   // A memory-bound job does not start while another one is still running: measured 9.0-9.1 GB per combo shard on this
   // machine, so two at once swap. The guard reads the other jobs' open tickets, so it needs no extra state.
-  if (job.heavy === true && heavyBusy(ctx, at, job.job)) return
+  if (job.heavy === true && heavyBusy(ctx, at, job.job)) return 'waiting for another memory-bound job to finish'
   let last = ctx.state.get(KV.cron.round(job.job, day)) ?? 0
   // The round ledger must agree with the trigger ledger: a round the trigger ledger does not hold was never delivered
   // (a crash between receive and the ledger write), so the cursor goes back instead of silently skipping that round.
@@ -663,8 +671,8 @@ export async function loopStep(ctx: SourceContext, repo: string, job: CronJob, a
   }
   lastRoundAlarm(ctx, job, day, last, at)
   // A round's trigger reaches a ticket about a minute later; without this the next round fires before that verdict exists.
-  if (last > 0 && roundPending(ctx, job.job, day, last)) return
-  if (last > 0 && lastRoundIdle(ctx, job.job, day, last)) return
+  if (last > 0 && roundPending(ctx, job.job, day, last)) return `round ${last} is not judged yet`
+  if (last > 0 && lastRoundIdle(ctx, job.job, day, last)) return `round ${last} asked for no new work`
   // The host's own verdict, from the products themselves: a round that finished cleanly but wrote nothing new ends the
   // window just as an explicit `no_new_work` does, so repetition does not depend on a worker remembering to say so.
   if (last > 0 && lastRoundState(ctx, job.job, day, last) === 'ready') {
@@ -674,7 +682,7 @@ export async function loopStep(ctx: SourceContext, repo: string, job: CronJob, a
       const escalate = noteIdle(ctx, job.job, day)
       const code = escalate ? 'noProduct' : 'productsIdle'
       if (once(ctx, 'idle', job.job, day)) ctx.report(SOURCE, health(escalate ? 'error' : 'ready', code, { job: job.job, day, detail: `${declared(job).join(', ')} 与上一轮相同` }))
-      return
+      return `round ${last} changed no product, so this window stops asking`
     }
     if (verdict === 'progress') noteProgress(ctx, job.job)
   }
@@ -682,18 +690,23 @@ export async function loopStep(ctx: SourceContext, repo: string, job: CronJob, a
   if (missing.length > 0 && once(ctx, 'missing', job.job, day)) {
     ctx.report(SOURCE, health('error', 'productMissing', { job: job.job, day, detail: missing.join(', ') }))
   }
-  if (last > 0 && failureStreak(ctx, job.job, day, last) >= 2) return
+  const streak = last > 0 ? failureStreak(ctx, job.job, day, last) : 0
+  if (streak >= 2) return `${streak} failed rounds in a row`
   const backoff = ignoreBackoff(ctx, job.job, day, last)
-  if (backoff !== undefined && at.getTime() - new Date(backoff.since).getTime() < backoff.wait) return
+  if (backoff !== undefined) {
+    const left = backoff.wait - (at.getTime() - new Date(backoff.since).getTime())
+    if (left > 0) return `retry in ${Math.ceil(left / 60_000)} min after refused rounds`
+  }
   const previous = last > 0 ? ctx.triggers.get(key('loop', job.job, day, String(last))) : undefined
-  if (previous && at.getTime() - new Date(previous.at).getTime() < ROUND_FLOOR_MS) return
+  if (previous && at.getTime() - new Date(previous.at).getTime() < ROUND_FLOOR_MS) return 'the last round fired under a minute ago'
   const round = last + 1
-  if (ctx.triggers.get(key('loop', job.job, day, String(round))) !== undefined) return
+  if (ctx.triggers.get(key('loop', job.job, day, String(round))) !== undefined) return `round ${round} is already delivered`
   // The baseline this round starts from, recorded before the round opens so a later tick can tell whether it changed any
   // of the job's products without racing the worker's own writes.
   const baseline = await productsFingerprint(repo, job)
   if (baseline !== undefined) ctx.state.set(KV.cron.product(job.job, day, round), { fingerprint: baseline })
   await fire(ctx, repo, job, at, round)
+  return `round ${round} is starting`
 }
 
 /** Reports a round that fired but never got a decision: a silent assessor looks exactly like work in progress. */
@@ -910,10 +923,13 @@ export async function fire(ctx: SourceContext, repo: string, job: CronJob, at: D
 
 /** One pass over every configured job: plain jobs reconcile their slots, loop jobs decide whether to open the next round. */
 export async function tick(ctx: SourceContext, config: CronConfig, at: Date): Promise<void> {
+  const held: string[] = []
   for (const job of config.jobs) {
     try {
-      if (job.loop) await loopStep(ctx, config.repo, job, at)
-      else { await reconcile(ctx, config.repo, job, at); await inspectSlot(ctx, config.repo, job, at) }
+      if (job.loop) {
+        const reason = await loopStep(ctx, config.repo, job, at)
+        if (reason !== undefined) held.push(`${job.job}: ${reason}`)
+      } else { await reconcile(ctx, config.repo, job, at); await inspectSlot(ctx, config.repo, job, at) }
     } catch (error) {
       // One job's failure must not silence the rest of the schedule.
       ctx.report(SOURCE, { state: 'error', detail: `${job.job}: ${String(error)}` })
@@ -923,6 +939,19 @@ export async function tick(ctx: SourceContext, config: CronConfig, at: Date): Pr
   const bad = config.jobs.filter(job => nextFire(job.cron, at) === null)
   if (bad.length > 0) ctx.report(SOURCE, health('error', 'badCron', { cron: bad.map(job => job.cron).join(', ') }))
   else if (ctx.state.get(KV.cron.plan) !== names) ctx.state.set(KV.cron.plan, names)
+  // The schedule states itself every tick, not only when it fires: between slots it used to publish nothing at all, so a
+  // schedule waiting for 23:40 and a schedule that had stopped looked the same in the panel and in any status check.
+  ctx.report(BEAT, standing(config, at, held))
+}
+
+/** What the schedule is doing at `at`: the window that is open and what holds its next round, or the fire it waits for. */
+export function standing(config: CronConfig, at: Date, held: string[]): Health {
+  const window = config.jobs.filter(job => job.loop && job.window && loopActive(job.window, at)).map(job => job.job)
+  if (window.length > 0) {
+    return { ...health('ready', 'standingHeld', { window: window.join(', '), held: held.length > 0 ? held.join('; ') : 'a round is starting' }), at: at.toISOString() }
+  }
+  const due = nextDue(config, at)
+  return { ...health('ready', 'standing', { next: due ? `${due.jobs.map(job => job.job).join(', ')} ${localStamp(due.at)}` : 'nothing' }), at: at.toISOString() }
 }
 
 export async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {

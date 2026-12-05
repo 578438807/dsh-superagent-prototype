@@ -4,6 +4,7 @@ import { expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, all, find, tab, click, text } from './fixtures/panel.tsx'
 import { server, droppedReply, threadSummary } from './fixtures/panel-server.ts'
+import { when } from '../src/client/text.ts'
 
 usePanel()
 it('leads the overview with the pending Tickets, then problems, the last day and the Executor, each linking to its stage', async () => {
@@ -26,6 +27,17 @@ it('leads the overview with the pending Tickets, then problems, the last day and
   expect(document.querySelector<HTMLAnchorElement>('a.dt-chip-link')?.href).toBe('https://github.com/acme/widgets/pull/42')
   await click(all('.dt-more-link').at(-1)!)
   expect(tab(zh['tab.execution']).getAttribute('aria-selected')).toBe('true')
+})
+
+// An idle Executor with no problem listed is either waiting for its next slot or stuck; the schedule's own heartbeat says
+// which, and the age beside it is what makes "alive" checkable instead of assumed.
+it('states the schedule\'s next slot beside the Executor, with how old the claim is', async () => {
+  server.schedule = { state: 'ready', code: 'standing', detail: 'No window is open; next review 2026-12-05 23:40',
+    values: { next: 'review 2026-12-05 23:40' }, at: '2026-09-22T00:00:00Z' }
+  await mount()
+  const line = [...document.querySelectorAll('.dt-hint')].find(item => item.textContent?.startsWith(zh.scheduleLabel))
+  expect(line?.textContent).toBe(`${zh.scheduleLabel}${zh.labelSeparator}${zh['healthCode.standing'].replace('{next}', 'review 2026-12-05 23:40')}`
+    + `${zh.labelSeparator}${when('2026-09-22T00:00:00Z', 'zh')}`)
 })
 
 it('re-evaluates or dismisses an unjudged Eval from the problem list', async () => {
