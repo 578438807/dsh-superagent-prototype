@@ -24,6 +24,8 @@ export interface SourceContextDeps {
   readonly feishuProblem?: SetupProblem | undefined
   /** Hands a Trigger to the Engine and schedules the pass that assesses it. */
   receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
+  /** Whether the ticket's worker still runs, so a Source can tell live work from a worker that went quiet. */
+  readonly busy?: (ticketId: string) => boolean
 }
 
 /**
@@ -62,6 +64,7 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       bindThread: (id, thread, own) => { deps.engine.bindThread(id, thread, own) },
       threadClosed: (thread, outcome, at) => { deps.engine.threadClosed(thread, outcome, at) },
       stop: (id, reason) => { deps.engine.stopTicket(id, reason) },
+      busy: id => deps.busy?.(id) ?? false,
     },
     decisions: { byThread: threadKey => store.decisions.byThread(threadKey) },
     triggers: { get: id => store.triggers.get(id), latest: thread => store.read.threadTriggers(thread, 1)[0] },

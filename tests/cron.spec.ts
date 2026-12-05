@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
-import { calendarFor, fire, inspectSlot, localDate, nextDue, nextFire, productsFingerprint, productsIdle, reconcile, stampFree, tradeDay, loopStep, standing, tick, BEAT } from '../src/sources/cron.ts'
+import { calendarFor, fire, inspectSlot, localDate, nextDue, nextFire, productsFingerprint, productsIdle, reconcile, stampFree, tradeDay, loopStep, stalled, standing, tick, BEAT } from '../src/sources/cron.ts'
 import type { CronJob } from '../src/sources/cron.ts'
 import { key } from '../src/core/index.ts'
 import type { SourceContext } from '../src/sources/host.ts'
@@ -470,6 +470,28 @@ it('names the open window and what holds its next round', async () => {
   } as unknown as SourceContext
   expect(await loopStep(ctx, '', loop(), window)).toBe('1 ticket still running from the last round')
   expect(await loopStep(ctx, '', loop(), new Date('2026-11-16T10:00:00+08:00'))).toBeUndefined()
+})
+
+// A ticket whose worker went idle on live background work is not a stall: on 2026-12-05 the loop stopped round 1 three
+// minutes into a 135-minute shard run, and the orphaned shards then refused every later round of that window.
+it('stops a quiet ticket but never one whose worker is still busy', async () => {
+  const waiting = { id: 't1', origin: { triggerIds: ['x'] }, updatedAt: '2026-12-04T18:31:50.178Z',
+    assignments: [{ report: { state: 'waiting', at: '2026-12-04T18:31:50.178Z' } }] }
+  const ctx = (busy?: boolean) => ({
+    state: { get: () => undefined, set: () => {} },
+    tickets: { open: () => [waiting], get: (id: string) => (id === 't1' ? waiting : undefined), stop: () => {},
+      ...(busy === undefined ? {} : { busy: () => busy }) },
+    triggers: { get: () => ({ at: '2026-12-04T17:26:29.956Z', meta: { job: 'daily-learn' } }) },
+    report: () => {},
+  }) as unknown as SourceContext
+  // 90 minutes after its last word, exactly when the loop stopped round 1: its three background jobs were still running.
+  const at = new Date('2026-12-04T20:02:09.199Z')
+  expect(stalled(ctx(true), loop(), at)).toEqual([])
+  expect(await loopStep(ctx(true), '', loop(), at)).toBe('1 ticket still running from the last round')
+  // The same ticket with nothing left running is the stall the slot retries instead of hanging all night.
+  expect(stalled(ctx(false), loop(), at)).toEqual(['t1'])
+  // A Source with no Executor to ask keeps the wall-clock answer rather than reading silence as work.
+  expect(stalled(ctx(undefined), loop(), at)).toEqual(['t1'])
 })
 
 it('refuses to guess trading days from a calendar that stopped being refreshed', async () => {

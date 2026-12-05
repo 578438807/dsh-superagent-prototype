@@ -612,12 +612,15 @@ function noteProgress(ctx: SourceContext, job: string): void {
 }
 
 /** A live ticket whose owner stopped touching it: stopped so the slot can be retried instead of hanging all night. */
-function stalled(ctx: SourceContext, job: CronJob, at: Date): string[] {
+export function stalled(ctx: SourceContext, job: CronJob, at: Date): string[] {
   const limit = job.stallMinutes * 60_000
   return openFor(ctx, job.job).filter(id => {
     if (concluded(ctx, id)) return false
     const ticket = ctx.tickets.get(id)
     if (!ticket) return false
+    // Its worker still runs (a turn in flight, or background work it went idle on) is work, not a stall: on 2026-12-05 this
+    // stopped round 1 ninety minutes into a 135-minute shard run, and the orphaned shards then refused every later round.
+    if (ctx.tickets.busy?.(id) === true) return false
     const touched = Date.parse(ticket.updatedAt)
     return Number.isFinite(touched) && at.getTime() - touched > limit
   })
