@@ -5,7 +5,7 @@ import { Button, Icon, StateDot } from './controls.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
 import { TicketLine } from './rows.tsx'
-import { healthText, localized, reasonLabel, valueLabel, readableMarkers } from './text.ts'
+import { healthText, localized, reasonLabel, valueLabel, readableMarkers, when } from './text.ts'
 import { CheckSetupButton, ConfirmButton, Hint, KeyValues, LoadState, Section, SetupMessage } from './widgets.tsx'
 
 function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () => Promise<void> }) {
@@ -152,6 +152,12 @@ export function OverviewPage() {
         {stat(t('queuedLabel'), data.executor.queued)}
         {stat(t('idleLabel'), data.executor.idle)}
       </div>}
+      {/* An idle Executor is either waiting for its next slot or stuck; the schedule's own heartbeat says which, and the
+          age beside it is what makes "alive" checkable rather than assumed. */}
+      {!setup?.problem && data.schedule && <p className="dt-hint dt-clamp">
+        {t('scheduleLabel')}{t('labelSeparator')}{healthText(t, data.schedule)}{data.schedule.at
+          ? `${t('labelSeparator')}${when(data.schedule.at, t('lang'))}` : ''}
+      </p>}
     </Section>
   </>
 }

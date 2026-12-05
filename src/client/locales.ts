@@ -36,6 +36,7 @@ const TEXT = {
   'health.feishu': ['飞书来源', 'Feishu Source'],
   'health.history': ['飞书补收', 'Feishu recovery'],
   'health.runtime': ['dsh-superagent', 'dsh-superagent'],
+  'health.beat': ['排班心跳', 'Schedule heartbeat'],
   'health.models': ['模型服务', 'Model service'],
   'health.assessment': ['发给主 Session 的评估', 'Evals sent to the main Session'],
   'health.launch': ['派工启动', 'Assignment launches'],
@@ -91,6 +92,7 @@ const TEXT = {
   statusTitle: ['状态', 'Status'],
   executingLabel: ['执行中', 'Executing'],
   queuedLabel: ['排队', 'Queued'],
+  scheduleLabel: ['排班', 'Schedule'],
   resumeProcessing: ['恢复处理', 'Resume processing'],
   resumeProcessingConfirm: ['恢复后继续评估、派工和发送回复。', 'Resuming starts Evals, Assignments and replies again.'],
   restartInterrupts: ['保存会重启 dsh-superagent：{count} 个进行中的派工会中断，并带恢复说明重新开始。', 'Saving restarts dsh-superagent: {count} running Assignments stop and start again with a recovery note.'],
@@ -843,6 +845,8 @@ const TEXT = {
   'healthCode.roundGap': ['{job}：{day} 第 {round} 轮的触发不存在，轮次游标已回退', HEALTH_TEXT.roundGap],
   'healthCode.stalled': ['{job}：{count} 张票 {minutes} 分钟没动静，已停止，槽位将重试', HEALTH_TEXT.stalled],
   'healthCode.roundIgnored': ['{job}：{day} 连续 {rounds} 轮被评估器拒收（最新第 {round} 轮），本岗没有在跑', HEALTH_TEXT.roundIgnored],
+  'healthCode.standing': ['现在没有窗口在开；下一项 {next}', HEALTH_TEXT.standing],
+  'healthCode.standingHeld': ['{window} 窗口开着但没起来：{held}', HEALTH_TEXT.standingHeld],
 } as const satisfies Record<string, readonly [string, string]>
 export type DshSuperagentKey = keyof typeof TEXT
 const language = (index: 0 | 1) => Object.fromEntries(Object.entries(TEXT).map(([key, pair]) => [key, pair[index]])) as Record<DshSuperagentKey, string>

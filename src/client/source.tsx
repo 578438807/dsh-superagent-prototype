@@ -99,9 +99,11 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
   const { problem, dropped } = source
   const { dot, label: state } = sourceMark(t, source.state)
   const { received, filtered, lastAt } = source.stats
-  // Omit healthy parts and suppress per-part notes when a setup problem already explains why the Source is stopped.
+  // Omit healthy parts and suppress per-part notes when a setup problem already explains why the Source is stopped. A
+  // `ready` part that carries a time is the exception: that is the Source's heartbeat, and dropping it is what made a
+  // schedule waiting for its next slot read as a schedule that had stopped.
   const notes = source.enabled && !problem && !setup?.problem ? source.health.filter(item => item.state === 'error'
-    || item.state === 'paused') : []
+    || item.state === 'paused' || (item.state === 'ready' && item.at !== undefined)) : []
   return <li className="dt-row">
     <Dot state={dot} label={state} />
     <div className="dt-row-main">
@@ -120,7 +122,7 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
       </p>}
       {notes.map(item => <p key={item.name} className={item.state === 'error' ? 'dt-error dt-clamp' : 'dt-hint dt-clamp'}>
         {valueLabel(t, 'health', item.name)}{t('labelSeparator')}<span className={item.code ? undefined : 'dt-mono'}>{healthText(t,
-          item)}</span>
+          item)}</span>{item.at ? `${t('labelSeparator')}${when(item.at, t('lang'))}` : ''}
       </p>)}
       {source.filtered.length > 0 && <DisclosureRow icon={<Icon name="filter" />} title={t('sourceFilteredTitle')} open={filteredOpen}
         onToggle={() => setFilteredOpen(!filteredOpen)}>

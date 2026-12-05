@@ -5,6 +5,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
 import { server, problemOf, droppedReply } from './fixtures/panel-server.ts'
+import { when } from '../src/client/text.ts'
 
 usePanel()
 it('shows each Source\'s state on the Source status and opens its settings from a setup problem', async () => {
@@ -205,6 +206,19 @@ it('shows a Source\'s health in the interface language, and a diagnostic as repo
   expect(github.textContent).not.toContain('consecutive')
   const feishu = all('.dt-form > .dt-list > .dt-row').find(row => row.querySelector('.dt-row-name')?.textContent === '飞书')!
   expect(feishu.querySelector('.dt-mono')?.textContent).toBe('socket closed')
+})
+
+// A Source's heartbeat is a `ready` part carrying a time. Hiding every healthy part is what made a schedule waiting for
+// its next slot read as a schedule that had stopped, so that one is shown with its age while the rest stay out of the way.
+it('shows a Source\'s heartbeat with its age, and keeps the rest of the healthy parts hidden', async () => {
+  server.health = { github: { state: 'ready', detail: '0 notifications; next poll ≥ 60s', at: '2026-09-22T00:00:00Z' },
+    feishu: { state: 'ready', detail: 'no Feishu account' } }
+  await mount()
+  await click(zh['tab.source'])
+  const github = all('.dt-form > .dt-list > .dt-row').find(row => row.querySelector('.dt-row-name')?.textContent === 'GitHub')!
+  expect(github.textContent).toContain(`GitHub 来源：0 notifications; next poll ≥ 60s：${when('2026-09-22T00:00:00Z', 'zh')}`)
+  const feishu = all('.dt-form > .dt-list > .dt-row').find(row => row.querySelector('.dt-row-name')?.textContent === '飞书')!
+  expect(feishu.textContent).not.toContain('no Feishu account')
 })
 
 it('shows a refused Source save with the output of the tool that failed on its own line', async () => {
