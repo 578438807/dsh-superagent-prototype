@@ -39,13 +39,27 @@ beforeEach(() => {
   mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'bin'))
   copyFileSync(join(import.meta.dirname, '..', 'scripts', 'dsh-superagent'), join(root, 'scripts', 'dsh-superagent'))
   processes()
-  program('ps', `import os, sys
+  program('ps', `import ctypes, os, sys
 root = ${JSON.stringify(root)}
+kernel32 = ctypes.windll.kernel32 if os.name == 'nt' else None
 def alive(pid):
     try:
-        os.kill(int(pid), 0)
+        pid = int(pid)
+    except ValueError:
+        return False
+    # os.kill(pid, 0) is CTRL_C_EVENT on Windows: it would interrupt this test's whole console.
+    if os.name == 'nt':
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        found = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel32.CloseHandle(handle)
+        return bool(found) and code.value == 259
+    try:
+        os.kill(pid, 0)
         return True
-    except (OSError, ValueError):
+    except OSError:
         return False
 source = root + '/ps.txt'
 if os.path.exists(root + '/launched') and os.path.exists(root + '/ps-started.txt'):

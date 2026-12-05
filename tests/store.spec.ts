@@ -256,7 +256,8 @@ it('creates the state directory for its owner alone, and the database readable b
       const entries = execFileSync('icacls', [target], { encoding: 'utf8', windowsHide: true }).split(/\r?\n/)
         .map(line => line.trim()).filter(line => line.includes(':(') && !line.includes('Mandatory Label\\'))
       expect(entries).toHaveLength(1)
-      expect(entries[0]).toContain(owner)
+      // `whoami` prints `machine\user` while `icacls` prints the account as stored, so compare without case.
+      expect(entries[0]!.toLowerCase()).toContain(owner.toLowerCase())
       expect(entries[0]).toContain('(F)')
       expect(entries[0]).not.toContain('(I)')
     }
