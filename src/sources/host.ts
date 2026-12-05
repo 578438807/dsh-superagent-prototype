@@ -76,6 +76,11 @@ export interface SourceContext {
     threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void
     /** Stops an open ticket (by a person, or by a Source for an overrun); a no-op when it is already ended. */
     stop(id: string, reason?: string): void
+    /**
+     * True while the ticket's worker still runs: a turn in flight, the background work of a worker that went idle, or a
+     * delivery on its way. Undefined where the Source has no Executor to ask, which reads as "not busy".
+     */
+    busy?(id: string): boolean
   }
   /** Decisions recorded on a Thread, oldest first; Sources read them to judge a loop round's result. */
   decisions: { byThread(threadKey: string): Decision[] }
