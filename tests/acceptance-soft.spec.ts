@@ -12,12 +12,12 @@ type Answer = string | Error | ReviewerChunk[]
 
 /** A reviewer that replays `answers` in order (the last one repeats) and records what it was asked. */
 function reviewerOf(...answers: Answer[]) {
-  const calls: { prompt: string; reasoningEffort?: string }[] = []
+  const calls: { prompt: string; reasoningEffort?: string; system?: string }[] = []
   const reviewer: Reviewer = {
     async *stream(options) {
       const indexed = Math.min(calls.length, answers.length - 1)
       const answer = answers[indexed]
-      calls.push({ prompt: options.messages[0]!.content[0]!.text, reasoningEffort: options.reasoningEffort })
+      calls.push({ prompt: options.messages[0]!.content[0]!.text, reasoningEffort: options.reasoningEffort, system: options.system })
       if (!answer) return
       if (answer instanceof Error) throw answer
       if (typeof answer === 'string') yield { type: 'text-delta', text: answer }
@@ -31,6 +31,8 @@ const text = (...parts: string[]): ReviewerChunk[] => parts.map(part => ({ type:
 const failure = (code: string, message: string): ReviewerChunk[] => [
   { type: 'finish', reason: { kind: 'error', failure: { code, message } } },
 ]
+/** A run the model's token limit cut short: the text stops mid-object. */
+const cutOff = (): ReviewerChunk => ({ type: 'finish', reason: { kind: 'length' } })
 
 it('skips the soft check when the rule has no soft criteria or no route', async () => {
   const { reviewer } = reviewerOf('{"pass":true}')
@@ -82,6 +84,32 @@ it('keeps every attempt in the failure it reports, transport failure and empty a
     passed: false,
     reasons: [expect.stringContaining('soft reviewer unavailable: 2 attempts: error: RATE_LIMIT: 429 too many requests; answered with no text')],
   })
+})
+
+it('keeps the verdict a run streamed before it broke, instead of blaming the report', async () => {
+  const { calls, reviewer } = reviewerOf([...text('{"pass": true, "reasons": []}'), ...failure('PI_AI_ERROR', 'the turn degenerated')])
+  expect(await reviewSoft(reviewer, route, rule(['clear']), 'done', signal)).toEqual({ passed: true, reasons: [], invalid: [] })
+  expect(calls).toHaveLength(1)
+})
+
+it('re-asks when the token limit cut the answer off, and names the truncation in the failure', async () => {
+  const truncated = reviewerOf([...text('{"pass": fal'), cutOff()], '{"pass": true}')
+  expect(await reviewSoft(truncated.reviewer, route, rule(['clear']), 'done', signal)).toMatchObject({ passed: true })
+  expect(truncated.calls).toHaveLength(2)
+  expect(truncated.calls[1]!.prompt).toContain('length')
+
+  const stillCut = reviewerOf([...text('{"pass": fal'), cutOff()])
+  expect(await reviewSoft(stillCut.reviewer, route, rule(['clear']), 'done', signal)).toMatchObject({
+    passed: false,
+    reasons: [expect.stringContaining('soft reviewer unavailable: 2 attempts: length')],
+  })
+})
+
+it('tells the reviewer what role it answers in, so it answers a verdict instead of a plan', async () => {
+  const { calls, reviewer } = reviewerOf('{"pass": true}')
+  await reviewSoft(reviewer, route, rule(['clear']), 'done', signal)
+  expect(calls[0]!.system).toContain('acceptance grader')
+  expect(calls[0]!.system).toContain('exactly one JSON object')
 })
 
 it('asks again with the unusable answer named when the reviewer answers without JSON', async () => {

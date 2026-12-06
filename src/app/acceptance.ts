@@ -395,6 +395,18 @@ export interface Reviewer {
 /** Times the reviewer is asked before the soft check reports it unavailable; a failed run is worth one re-ask. */
 const REVIEW_ATTEMPTS = 2
 
+/**
+ * Role the reviewer answers in. Without it the grading prompt reads like a task assignment and the model replies with a
+ * plan ("I'll verify the report …") instead of the verdict, which no retry can turn into a JSON answer.
+ */
+const REVIEW_SYSTEM = [
+  'You are an acceptance grader. You cannot run commands, read files or use tools; judge only the text you are given.',
+  'Answer with exactly one JSON object and nothing else: no plan, no preamble, no commentary.',
+].join(' ')
+
+/** Finish reasons that mean the streamed text is not a complete answer. */
+const UNUSABLE_ENDINGS = new Set(['error', 'aborted', 'length'])
+
 /** One complete answer: the text it streamed and the failure that ended it, if any. */
 interface Answer {
   text: string
@@ -402,9 +414,9 @@ interface Answer {
 }
 
 /**
- * Reads a whole reviewer answer, including the terminal `finish` chunk. A run whose reason is `error` or `aborted`
- * produced no usable answer even when some text arrived first, so it is reported as a failure for the caller to retry
- * instead of being blamed on the report.
+ * Reads a whole reviewer answer, including the terminal `finish` chunk. A run that ended in `error`, `aborted` or
+ * `length` still hands back the text it streamed, because a complete verdict that arrived before the stream broke is
+ * a verdict; the caller parses that text first and only reports `failure` when nothing usable is in it.
  */
 async function readAnswer(reviewer: Reviewer, route: ReviewRoute, prompt: string, signal: AbortSignal): Promise<Answer> {
   const text: string[] = []
@@ -415,11 +427,13 @@ async function readAnswer(reviewer: Reviewer, route: ReviewRoute, prompt: string
       model: route.model,
       ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
       messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      system: REVIEW_SYSTEM,
       signal,
     })) {
       if (chunk.type === 'text-delta' && chunk.text) text.push(chunk.text)
-      if (chunk.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) {
-        failure = [chunk.reason.kind, chunk.reason.failure?.code, chunk.reason.failure?.message].filter(Boolean).join(': ')
+      const kind = chunk.type === 'finish' ? chunk.reason?.kind : undefined
+      if (kind && UNUSABLE_ENDINGS.has(kind)) {
+        failure = [kind, chunk.reason?.failure?.code, chunk.reason?.failure?.message].filter(Boolean).join(': ')
       }
     }
   } catch (error) {
@@ -497,10 +511,10 @@ export async function reviewSoft(reviewer: Reviewer, route: ReviewRoute | undefi
   for (let attempt = 1; attempt <= REVIEW_ATTEMPTS; attempt++) {
     const answer = await readAnswer(reviewer, route, attempt === 1 ? prompt : `${prompt}\n\nYour previous answer could not be used (${trail[trail.length - 1]}). Reply with one JSON object and nothing else.`, signal)
     if (signal.aborted) return { passed: false, reasons: ['soft reviewer unavailable: aborted'], invalid: [] }
-    if (!answer.failure) {
-      const verdict = verdictOf(answer.text)
-      if (verdict) return { ...verdict, invalid: [] }
-    }
+    // A verdict the model produced is a verdict: a stream that broke after it, or a token limit that cut off only the
+    // trailing prose, must not turn into "the reviewer failed" and cost the ticket another round.
+    const verdict = verdictOf(answer.text)
+    if (verdict) return { ...verdict, invalid: [] }
     if (answer.failure) transport = true
     trail.push(answer.failure || (answer.text.trim() ? `answered without a JSON verdict: ${quotation(answer.text)}` : 'answered with no text'))
   }
