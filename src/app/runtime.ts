@@ -1,6 +1,8 @@
 /** Application composition root and lifecycle manager for dsh-superagent. */
 /** Ten minutes between wake-ups: often enough to notice a stall, rare enough not to nag. */
 const HEARTBEAT_MS = 10 * 60_000
+/** How often one Thread's request is queued again after its Eval ran out, per day: a broken assessor must not be asked forever. */
+const RECOVER_TRIES = 3
 /** The wake-up text: a check, not a job. */
 const HEARTBEAT_TEXT = 'Heartbeat: read outputs/failures for today, triage what is stuck, and update the state board. Also run python scripts/loop_liveness.py --hours 6: a job reported did-not-run means it never started, not that nothing was stuck. Zero tickets at a trigger time is an alarm; failures/ and live-ticket counts cannot show it. Do not open a ticket for this message.'
 /** Ten minutes before the window closes, ask for the daily summary even while tickets are still open. */
@@ -33,7 +35,8 @@ import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
 import { Store } from './store.ts'
-import { evalsHealth } from './views/overview.ts'
+import { evalsHealth, unjudged } from './views/overview.ts'
+import { dayAgo } from './views/records.ts'
 import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
@@ -220,17 +223,28 @@ export class Runtime extends Service implements SourceHost {
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
-  /** Wakes the main Session only: a heartbeat never opens a ticket, it just asks the session to look again. */
-  private beat(): void {
+  /**
+   * Wakes the main Session only: a heartbeat never opens a ticket, it just asks the session to look again. With nothing open the
+   * loop has gone quiet, which is the gap the plain heartbeat exists to fill. With tickets open it speaks only about a stall that
+   * nothing else surfaces: a worker that went silent, or an Eval that ran out and left a person's request unassessed.
+   */
+  beat(): void {
     if (this.closing() || this.paused()) return
     this.summarize()
+    // Read before `supervise()` re-queues them: these are the requests the loop had left without an assessment.
+    const unassessed = unjudged(this.store, dayAgo())
     this.supervise()
     const open = this.store.tickets.open()
-    for (const ticket of open) if (this.executor.stalled(ticket.id)) this.engine.stallNudge(ticket.id)
-    // Nothing open means the loop has gone quiet: that is the gap the heartbeat exists to fill.
-    if (open.length > 0) return
+    const silent = open.filter(ticket => this.executor.stalled(ticket.id))
+    for (const ticket of silent) this.engine.stallNudge(ticket.id)
     const slot = new Date().toISOString().slice(0, 16)
-    this.sessions.relay(`heartbeat:${slot}`, HEARTBEAT_TEXT)
+    if (open.length === 0) { this.sessions.relay(`heartbeat:${slot}`, HEARTBEAT_TEXT); return }
+    if (!silent.length && !unassessed.length) return
+    const lines = [`Heartbeat: ${open.length} ticket(s) are open and the loop is not quiet:`]
+    if (silent.length) lines.push(`- ${silent.length} worker(s) went silent and were asked for a status: ${silent.map(ticket => ticket.id).join(', ')}`)
+    if (unassessed.length) lines.push(`- ${unassessed.length} request(s) had no assessment and were queued again: ${unassessed.map(item => item.thread.key).join(', ')}`)
+    lines.push('Triage what is stuck; do not open a ticket for this message.')
+    this.sessions.relay(`heartbeat:${slot}`, lines.join('\n'))
   }
   /**
    * Drives open tickets whose own done list is still uncovered: an idle or waiting worker that stopped before its goal is
@@ -243,6 +257,7 @@ export class Runtime extends Service implements SourceHost {
       const items = uncoveredDone(ticket.mandate.done_when, latestReport(ticket)?.completion)
       if (items.length > 0) this.engine.continueGoal(ticket.id, items)
     }
+    this.recoverEvals()
     // Work that ended failed, blocked or stopped has to be taken over by another ticket, and the list comes from the whole store
     // rather than from what someone remembers. Each day speaks about the set once, so a heartbeat loop does not repeat itself.
     const { orphans } = succession(this.store.tickets.list())
@@ -250,6 +265,19 @@ export class Runtime extends Service implements SourceHost {
     const listed = orphans.slice(0, 20).map(item => `- ${item.ticket} (${item.state}) ${item.title}`).join('\n')
     this.sessions.relay(`succession:${localDate(new Date())}`,
       `These tickets ended failed, blocked or stopped, and no ticket has taken their work over:\n${listed}\n\nGive each a successor ticket by accepting its work explicitly, or say in that ticket's thread why the work is not continued.`)
+  }
+  /**
+   * Queues a request whose Eval ran out of requeues once more, so a timeout cannot leave a person's request decided by nobody for
+   * good. Bounded per Thread per day: an assessor that keeps timing out is reported by `evalsHealth`, not retried forever.
+   */
+  private recoverEvals(): void {
+    const since = dayAgo()
+    for (const { thread, decision } of unjudged(this.store, since)) {
+      const ran = this.store.decisions.byThread(thread.key).filter(item => item.kind === 'unavailable' && item.at >= since).length
+      if (ran > RECOVER_TRIES) continue
+      const trigger = decision.triggerIds[0]
+      if (trigger !== undefined) this.engine.reevaluate(trigger)
+    }
   }
   /** Asks for today's summary once, in the last stretch of the window, whether or not tickets are open. */
   private summarize(): void {
