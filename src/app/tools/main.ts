@@ -40,56 +40,81 @@ function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: 
     ...(ticket ? { ticket: ticketCard(ticket) } : {}) }
 }
 const fromDecision = (decision: Decision) => ({ decision: decision.kind, reason: reasonText(decision.reason), ticketId: decision.ticketId })
+const KINDS = ['accept', 'attach', 'ignore', 'stop'] as const
+type Kind = (typeof KINDS)[number]
+type Field = 'ticket_id' | 'title' | 'worktree_name' | 'acknowledgement' | 'note' | 'tools' | 'done_when' | 'reason'
 /**
- * One routing decision of `orchestrator_route`. The schema holds only its shape: each kind's fields are checked as its item
- * runs (`FIELDS`), so an item that lacks one, or whose value breaks a limit, is refused alone.
+ * Each field's check, the kinds whose items read it and those that need it; an item of another kind leaves it unread. The item's
+ * declaration and its check both read this table, so a field cannot be required at runtime and optional in what the caller reads.
  */
-const RouteItemSchema = z.object({
-  kind: z.enum(['accept', 'attach', 'ignore', 'stop']),
-  trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
-  ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
-  title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
-  worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
-  acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
-  note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
-  tools: z.array(z.string().trim().min(1).max(60)).max(8).nullish().describe('accept: the tools or capabilities the ticket declares beyond the worker baseline; omit to keep the baseline alone. A declaration names what the work needs, and never grants what the profile does not have.'),
-  done_when: z.array(z.string().min(1).max(200)).min(1).max(20).nullish().describe('accept: the items the original request itself must deliver, one per part of it (a section, a behaviour, a file), each a short imperative phrase in the source language. The ticket\'s worker has to account for every one of them with evidence before it may report ready, so the goal cannot be narrowed to the part that a pull request covers.'),
-  reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
-}).strict()
-type RouteItem = z.infer<typeof RouteItemSchema>
-type Kind = RouteItem['kind']
-type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id'>
-/** Each field's check, the kinds whose items read it and those that need it; an item of another kind leaves it unread. */
 const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: readonly Kind[] }> = {
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
   title: { check: z.string().max(200), reads: ['accept'], needs: ['accept'] },
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
-tools: { check: z.array(z.string().trim().min(1).max(60)).max(8), reads: ['accept'], needs: [] },
+  tools: { check: z.array(z.string().trim().min(1).max(60)).max(8), reads: ['accept'], needs: [] },
   // An accept freezes the request's own done items, so every explicit request starts with a checklist instead of a title.
   done_when: { check: DoneWhenSchema, reads: ['accept'], needs: ['accept'] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
 }
+/** What a field's description opens with: the kinds that read it, marking those that cannot run without it. */
+const readBy = (field: Field): string => {
+  const { reads, needs } = FIELDS[field]
+  const required = reads.filter(kind => needs.includes(kind))
+  return [...required.length > 0 ? [`${required.join(' and ')} (required)`] : [], ...reads.filter(kind => !needs.includes(kind))].join(' and ')
+}
+/** What each kind cannot run without, in the order the kinds are declared, for the tool's own description. */
+const needsOf = (): string => KINDS.flatMap(kind => {
+  const fields = (Object.keys(FIELDS) as Field[]).filter(field => FIELDS[field].needs.includes(kind))
+  return fields.length > 0 ? [`${kind} needs ${fields.join(', ')}`] : []
+}).join('; ')
+/**
+ * One routing decision of `orchestrator_route`. The schema holds only its shape, so an item that a field its kind needs is
+ * missing from, or whose value breaks a field's limit, is refused alone; `FIELDS` marks in each description which kinds cannot
+ * run without it, and the tool's description states each kind's fields.
+ */
+const RouteItemSchema = z.object({
+  kind: z.enum(KINDS),
+  trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
+  ticket_id: z.string().nullish().describe(`${readBy('ticket_id')}: the ticket.`),
+  title: z.string().nullish().describe(`${readBy('title')}: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.`),
+  worktree_name: z.string().nullish().describe(`${readBy('worktree_name')}: ${WorktreeNameSchema.description ?? ''}`),
+  acknowledgement: z.string().nullish().describe(`${readBy('acknowledgement')}: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
+  note: z.string().nullish().describe(`${readBy('note')}: ${RoutingNoteSchema.description ?? ''}`),
+  tools: z.array(z.string().trim().min(1).max(60)).max(8).nullish().describe(`${readBy('tools')}: the tools or capabilities the ticket declares beyond the worker baseline; omit to keep the baseline alone. A declaration names what the work needs, and never grants what the profile does not have.`),
+  done_when: z.array(z.string().min(1).max(200)).min(1).max(20).nullish().describe(`${readBy('done_when')}: the items the original request itself must deliver, one per part of it (a section, a behaviour, a file), each a short imperative phrase in the source language. The ticket\'s worker has to account for every one of them with evidence before it may report ready, so the goal cannot be narrowed to the part that a pull request covers.`),
+  reason: z.string().nullish().describe(`${readBy('reason')}: why, at most 500 characters.`),
+}).strict()
+type RouteItem = z.infer<typeof RouteItemSchema>
+/** A field or kind declared without a check, or a check without a declaration, fails the typecheck instead of the caller. */
+type Same<A extends string, B extends string> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
+const declaredFields: Same<Field, Exclude<keyof RouteItem, 'kind' | 'trigger_id'>> = true
+const declaredKinds: Same<Kind, RouteItem['kind']> = true
 /** Whether a field's value is empty: an absent one, a blank string, or an empty list. */
 function blank(value: unknown): boolean {
   if (value === undefined || value === null) return true
   if (typeof value === 'string') return value.trim() === ''
   return Array.isArray(value) && value.length === 0
 }
-/** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
+/** Why an item cannot run: every field its kind needs but lacks, and every field it reads that breaks its limit. */
 function invalid(item: RouteItem): string | undefined {
+  const missing: string[] = []
+  const broken: string[] = []
   for (const [field, { check, reads, needs }] of Object.entries(FIELDS) as [Field, typeof FIELDS[Field]][]) {
-    const value = item[field]
     if (!reads.includes(item.kind)) continue
-if (blank(value)) {
-      if (needs.includes(item.kind)) return `${item.kind} needs ${field}`
+    const value = item[field]
+    if (blank(value)) {
+      if (needs.includes(item.kind)) missing.push(field)
       continue
     }
     const checked = check.safeParse(value)
-    if (!checked.success) return `${field}: ${checked.error.issues[0]?.message ?? 'invalid'}`
+    if (!checked.success) broken.push(`${field}: ${checked.error.issues[0]?.message ?? 'invalid'}`)
   }
-  return undefined
+  if (missing.length === 0 && broken.length === 0) return undefined
+  // One refusal names every field to add or correct, so the caller repairs the decision in one resend instead of one field per call.
+  const named = [...missing.length > 0 ? [`${item.kind} needs ${missing.join(', ')}`] : [], ...broken]
+  return `${named.join('; ')}. Add or correct the named fields in this decision and send it again`
 }
 type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[] }
 /**
@@ -137,7 +162,7 @@ acknowledgement: item.acknowledgement!, name: item.worktree_name!, done_when: it
 function routeTool(host: MainToolsHost): Tool {
   return tool({
     name: 'orchestrator_route',
-    description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
+    description: `Route candidates, one item each by the card's trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person's stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others and names every field to add or correct. ${needsOf()}. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.`,
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
     execute: async ({ decisions }) => {
       const decided = new Map<string, string>()

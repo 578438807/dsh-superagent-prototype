@@ -164,7 +164,7 @@ it('routes several triggers in one call, in order, and answers a refused or fail
   ] }) as { results: Record<string, unknown>[] }
   expect(results).toEqual([
     { trigger_id: thanks.id, kind: 'ignore', decision: 'ignore', reason: 'Thanks only.' },
-    { trigger_id: request.id, kind: 'stop', refused: 'stop needs ticket_id' },
+    { trigger_id: request.id, kind: 'stop', refused: 'stop needs ticket_id. Add or correct the named fields in this decision and send it again' },
     expect.objectContaining({ trigger_id: request.id, kind: 'accept', decision: 'accept', ticket: expect.objectContaining({ title: 'Other' }) }),
     { trigger_id: other.id, kind: 'attach', refused: 'Unknown ticket' },
     // An unexpected failure recorded nothing, which the item may be sent again for.
@@ -188,10 +188,10 @@ it('refuses alone an item that lacks a field its kind needs or breaks a field\'s
     { kind: 'ignore', trigger_id: e, reason: 'chat', ticket_id: null, title: null, note: null },
   ] }) as { results: Record<string, unknown>[] }
   expect(results).toEqual([
-    { trigger_id: a, kind: 'accept', refused: 'accept needs worktree_name' },
-    { trigger_id: b, kind: 'accept', refused: expect.stringMatching(/^worktree_name: /) },
-    { trigger_id: c, kind: 'accept', refused: expect.stringMatching(new RegExp(`^note: .*${NOTE_WORDS} words`)) },
-    { trigger_id: d, kind: 'accept', refused: 'accept needs title' },
+    { trigger_id: a, kind: 'accept', refused: 'accept needs worktree_name, done_when. Add or correct the named fields in this decision and send it again' },
+    { trigger_id: b, kind: 'accept', refused: expect.stringMatching(/^accept needs done_when; worktree_name: /) },
+    { trigger_id: c, kind: 'accept', refused: expect.stringMatching(new RegExp(`^accept needs done_when; note: .*${NOTE_WORDS} words`)) },
+    { trigger_id: d, kind: 'accept', refused: 'accept needs title, done_when. Add or correct the named fields in this decision and send it again' },
     { trigger_id: e, kind: 'ignore', decision: 'ignore', reason: 'chat' },
   ])
   expect(h.runtime.store.tickets.list()).toEqual([])
@@ -224,6 +224,29 @@ it('states each routing field\'s limit in its description, which the schema leav
   const limits: Record<string, string[]> = { title: ['200 characters'], worktree_name: ['kebab-case', '32 characters'],
     acknowledgement: [`${IM_WORDS} words`], note: [`${NOTE_WORDS} words`, 'Never add implementation instructions'], reason: ['500 characters'] }
   for (const [field, phrases] of Object.entries(limits)) for (const phrase of phrases) expect(fields[field]!.description, field).toContain(phrase)
+})
+
+it('marks each kind\'s required fields in the declaration from the same table its check reads, and answers a bare accept with every one of them', async () => {
+  type Schema = { description: string; parameters: { properties: { decisions: { items: { properties: Record<string, { description?: string }> } } } } }
+  const route = h.tools.get(h.runtime.masterId)!.get('orchestrator_route') as unknown as Schema
+  const fields = route.parameters.properties.decisions.items.properties
+  const description = (field: string) => fields[field]!.description!
+  // The declaration states the requirement where the caller reads it, so an accept without it is not discovered only by a refusal.
+  for (const field of ['title', 'worktree_name', 'acknowledgement', 'done_when']) expect(description(field), field).toMatch(/^accept \(required\): /)
+  expect(description('ticket_id')).toMatch(/^attach and stop \(required\): /)
+  expect(description('reason')).toMatch(/^ignore \(required\) and stop: /)
+  for (const field of ['note', 'tools']) expect(description(field), field).not.toContain('required')
+  expect(route.description).toContain('accept needs title, worktree_name, acknowledgement, done_when')
+  // The original failing path: an accept that lacks the fields its kind needs is refused alone, naming all of them and how to repair it.
+  const trigger = feishu('7', '@bot 修一下导出按钮')
+  h.runtime.receive(trigger); await h.runtime.idle()
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: trigger.id }] })).toEqual({ results: [
+    { trigger_id: trigger.id, kind: 'accept',
+      refused: 'accept needs title, worktree_name, acknowledgement, done_when. Add or correct the named fields in this decision and send it again' }] })
+  // The same decision with those fields is accepted in one call: the refusal told the caller what to add and where.
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: trigger.id,
+    title: '修一下导出按钮', worktree_name: 'fix-export', acknowledgement: '收到，修一下导出按钮。', done_when: ['导出按钮可用'] }] }))
+    .toMatchObject({ results: [{ trigger_id: trigger.id, kind: 'accept', decision: 'accept' }] })
 })
 
 it('stops one follow-up for each ticket it reached, in one call', async () => {
