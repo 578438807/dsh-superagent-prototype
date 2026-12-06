@@ -98,6 +98,8 @@ export class Runtime extends Service implements SourceHost {
   private quiet = 0
   /** Wakes the main Session while the window is open so it keeps triaging even when no report arrives. */
   private heartbeat?: ReturnType<typeof setInterval>
+  /** The parked tickets the last heartbeat spoke about, so the same set is not repeated on every round. */
+  private parkedRelayed?: string
   private readonly restartFn: () => void
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
     super(ctx, 'orchestrator')
@@ -225,8 +227,9 @@ export class Runtime extends Service implements SourceHost {
   private closing(): boolean { return this.closingFlag }
   /**
    * Wakes the main Session only: a heartbeat never opens a ticket, it just asks the session to look again. With nothing open the
-   * loop has gone quiet, which is the gap the plain heartbeat exists to fill. With tickets open it speaks only about a stall that
-   * nothing else surfaces: a worker that went silent, or an Eval that ran out and left a person's request unassessed.
+   * loop has gone quiet, which is the gap the plain heartbeat exists to fill. With tickets open it speaks only about what nothing
+   * else surfaces: a worker that went silent, an Eval that ran out and left a person's request unassessed, or a ticket no worker
+   * can pick up again because its last Assignment ended and its own done list gives `supervise()` nothing to push.
    */
   beat(): void {
     if (this.closing() || this.paused()) return
@@ -237,14 +240,33 @@ export class Runtime extends Service implements SourceHost {
     const open = this.store.tickets.open()
     const silent = open.filter(ticket => this.executor.stalled(ticket.id))
     for (const ticket of silent) this.engine.stallNudge(ticket.id)
+    // A set that keeps failing to move is news once, not every ten minutes: an unchanged list stays quiet.
+    const parked = this.parked()
+    const quiet = parked.join(',')
+    const news = parked.length > 0 && quiet !== this.parkedRelayed
     const slot = new Date().toISOString().slice(0, 16)
     if (open.length === 0) { this.sessions.relay(`heartbeat:${slot}`, HEARTBEAT_TEXT); return }
-    if (!silent.length && !unassessed.length) return
+    if (!silent.length && !unassessed.length && !news) return
     const lines = [`Heartbeat: ${open.length} ticket(s) are open and the loop is not quiet:`]
     if (silent.length) lines.push(`- ${silent.length} worker(s) went silent and were asked for a status: ${silent.map(ticket => ticket.id).join(', ')}`)
     if (unassessed.length) lines.push(`- ${unassessed.length} request(s) had no assessment and were queued again: ${unassessed.map(item => item.thread.key).join(', ')}`)
+    if (news) {
+      lines.push(`- ${parked.length} ticket(s) have no worker and nothing starts them again: ${quiet}`)
+      this.parkedRelayed = quiet
+    }
     lines.push('Triage what is stuck; do not open a ticket for this message.')
     this.sessions.relay(`heartbeat:${slot}`, lines.join('\n'))
+  }
+
+  /**
+   * Open tickets no worker can pick up again: the latest Assignment ended, nothing is queued behind it, and no person was asked
+   * anything. `Tickets.continueGoal` only pushes a ticket whose done list still has uncovered items, so one accepted without a
+   * frozen list — or one the host already continued as often as it allows — sits here until someone looks at it.
+   */
+  private parked(): string[] {
+    return this.store.tickets.open()
+      .filter(ticket => !ticket.attention && !ticket.delivery && ticket.assignments.at(-1)?.state === 'ended')
+      .map(ticket => ticket.id)
   }
   /**
    * Drives open tickets whose own done list is still uncovered: an idle or waiting worker that stopped before its goal is

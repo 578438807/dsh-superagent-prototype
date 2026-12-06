@@ -855,6 +855,29 @@ it('queues a Thread whose assessment timed out again, but stops after three trie
   expect(overviewOf(runtime).problems.filter(problem => problem.kind === 'eval-unavailable')).toHaveLength(1)
 })
 
+it('speaks once about a ticket no worker can pick up again, and keeps quiet while that set is unchanged', async () => {
+  const { ticket } = await acceptedTicket()
+  const text = () => relays(runtime.masterId).map(item => String(item.text ?? ''))
+  const sent = text().length
+  runtime.beat()
+  expect(text()).toHaveLength(sent)
+  // The state a ticket ends in when it was accepted without a frozen done list: its last Assignment ended, nothing is queued, and
+  // `supervise()` finds no uncovered item to continue it with. No worker will ever come back to it on its own.
+  runtime.store.atomic(() => {
+    const stored = runtime.store.tickets.get(ticket.id)!
+    runtime.store.tickets.save({ ...stored, mandate: { ...stored.mandate, done_when: [] }, assignments: [{ ...stored.assignments.at(-1)!, state: 'ended' }] })
+  })
+  runtime.beat()
+  await vi.waitFor(() => expect(text().filter(entry => entry.includes('not quiet'))).toHaveLength(1))
+  const [wakeUp] = text().filter(entry => entry.includes('not quiet'))
+  expect(wakeUp).toContain('nothing starts them again')
+  expect(wakeUp).toContain(ticket.id)
+  // The same set is not news twice in a row.
+  const repeated = text().length
+  runtime.beat()
+  expect(text()).toHaveLength(repeated)
+})
+
 it('asks a question where the human message that raised it was written, not in the ticket\'s original conversation', async () => {
   const { ticket, trigger, sessionId } = await acceptedTicket()
   subscribe(ticket.id, { source: 'github', id: '42' })
