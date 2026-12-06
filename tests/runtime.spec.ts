@@ -821,6 +821,40 @@ it('queues a requeued trigger visibly and tells the orchestrator', async () => {
   await vi.waitFor(() => expect(agents.get(runtime.masterId)!.inject).toHaveBeenCalled())
 })
 
+it('wakes the orchestrator when a request was left unassessed, queues it again, and stays quiet while nothing is wrong', async () => {
+  await acceptedTicket()
+  const accepted = runtime.store.read.recentDecisions(0, 1)[0]!
+  const text = () => relays(runtime.masterId).map(item => String(item.text ?? ''))
+  const sent = text().length
+  // A ticket is open and its worker is busy: an ordinary beat has nothing to say, so it relays no wake-up at all.
+  runtime.beat()
+  expect(text()).toHaveLength(sent)
+  // The Eval ran out without judging the request. Nothing else in the runtime re-queues it, so the beat has to.
+  runtime.store.decisions.save({ ...accepted, id: 'timeout-1', kind: 'unavailable', reason: [{ code: 'timeout' }], at: new Date().toISOString() })
+  runtime.beat()
+  await vi.waitFor(() => expect(text().filter(entry => entry.includes('not quiet'))).toHaveLength(1))
+  const [wakeUp] = text().filter(entry => entry.includes('not quiet'))
+  expect(wakeUp).toContain('had no assessment')
+  expect(wakeUp).toContain(accepted.threadKey)
+  expect(threadDetail(viewsOf(runtime), accepted.threadKey, undefined, 50)!.timeline[0]!.disposition).toMatchObject({ queued: true })
+})
+
+it('queues a Thread whose assessment timed out again, but stops after three tries a day and keeps listing the problem', async () => {
+  await acceptedTicket()
+  const accepted = runtime.store.read.recentDecisions(0, 1)[0]!
+  const timeout = (id: string) => runtime.store.decisions.save({ ...accepted, id, kind: 'unavailable', reason: [{ code: 'timeout' }], at: new Date().toISOString() })
+  const disposition = () => threadDetail(viewsOf(runtime), accepted.threadKey, undefined, 50)!.timeline[0]!.disposition
+  timeout('timeout-1')
+  runtime.supervise()
+  expect(disposition()).toMatchObject({ queued: true })
+  // Four timeouts inside a day is a broken assessor, not a lost request: the queue is not asked a fourth time.
+  for (const id of ['timeout-2', 'timeout-3', 'timeout-4']) timeout(id)
+  runtime.store.atomic(() => runtime.store.threads.save({ ...runtime.store.threads.get(accepted.threadKey)!, pending: [], evaluating: undefined }))
+  runtime.supervise()
+  expect(disposition()).not.toMatchObject({ queued: true })
+  expect(overviewOf(runtime).problems.filter(problem => problem.kind === 'eval-unavailable')).toHaveLength(1)
+})
+
 it('asks a question where the human message that raised it was written, not in the ticket\'s original conversation', async () => {
   const { ticket, trigger, sessionId } = await acceptedTicket()
   subscribe(ticket.id, { source: 'github', id: '42' })
