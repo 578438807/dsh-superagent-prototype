@@ -175,7 +175,7 @@ export function uncoveredDone(frozen: readonly string[] | undefined, completion:
  * ticket to take the work over, which the successor records on it as `supersededBy`.
  */
 export function needSuccessor(ticket: Ticket): boolean {
-  if (ticket.ended) return ticket.ended.outcome === 'stopped' || ticket.ended.outcome === 'dropped'
+  if (ticket.ended) return !ticket.ended.retired && (ticket.ended.outcome === 'stopped' || ticket.ended.outcome === 'dropped')
   const report = latestReport(ticket)
   return !!report && (report.state === 'failed' || report.state === 'blocked') && !runningAssignment(ticket)
 }
@@ -403,7 +403,7 @@ export interface Ticket {
   /** The Channels of the messages it was accepted from, which its replies go to. */
   channels: ChannelRef[]
   /** When, by whom, and how the ticket ended, with a person's or the host's reason beyond the outcome; an open ticket has none. */
-  ended?: { at: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string }
+  ended?: { at: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string; retired?: boolean }
   /** Open question for a person; cleared by the executor or when the ticket ends. */
   attention?: Attention
   assignments: Assignment[]

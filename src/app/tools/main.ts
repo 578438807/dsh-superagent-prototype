@@ -202,6 +202,12 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       execute: async args => routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(args.ticket_id).id }),
     }),
     tool({
+      name: 'orchestrator_ticket_retire',
+      description: 'Clear a failed or blocked report from the active queue without replay when concrete evidence shows its PR merged with covered work, a successor finished it, or no work remains. Never retire a ticket while an Assignment is running, a person decision is pending, or human input is undelivered.',
+      schema: z.object({ ticket_id: z.string(), reason: z.string().trim().min(1).max(500) }).strict(),
+      execute: async args => routed(host, { reason: `Retired without replay: ${args.reason}`, ticketId: host.engine.retireTicket(args.ticket_id, args.reason).id }),
+    }),
+    tool({
       name: 'orchestrator_ticket_request_status',
       description: 'Ask the worker of an idle ticket, one whose turn ended without a report, for a status report; for other tickets it sends nothing and returns the card.',
       schema: z.object({ ticket_id: z.string() }).strict(),

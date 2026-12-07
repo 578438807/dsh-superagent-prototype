@@ -13,6 +13,11 @@ import { canRetry } from './stage.ts'
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
 /** Whether an Input is a message no person wrote, such as CI's, a bot's, or the main Session's note. */
 export const automatic = (input: TicketInput | undefined): boolean => input?.kind === 'note' || (input?.kind === 'trigger' && !input.human)
+/** Whether a person's message is still waiting undelivered: only a human Trigger carries a person's words. */
+const humanInputWaiting = (ticket: Ticket): boolean => ticket.undelivered.some(id => {
+  const input = ticket.inputs.find(item => item.id === id)
+  return input?.kind === 'trigger' && input.human === true
+})
 /**
  * Whether a ticket's worker read a Trigger Input before `until`, its latest report or turn end: its Session took the message
  * into a step before then. One delivered before reads were recorded counts as read once it reached the worker by then.
@@ -453,29 +458,63 @@ export class Tickets extends EnginePart {
     ticket.undelivered.unshift(...untaken.map(input => input.id))
   }
   /**
+   * Retire a failed/blocked ticket whose remaining work is demonstrably unnecessary or owned by a finished successor.
+   * A running worker, a pending person question, or an undelivered human message is never retired by this housekeeping path.
+   */
+  retire(ticketId: string, reason: string): Ticket {
+    const ticket = this.require(ticketId)
+    if (ticket.ended?.retired) return ticket
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    if (!reason.trim()) throw new UserError('retireReasonRequired')
+    if (runningAssignment(ticket)) throw new UserError('ticketRunning')
+    const state = latestReport(ticket)?.state
+    if (state !== 'failed' && state !== 'blocked') throw new UserError('ticketNotFailedOrBlocked')
+    if (ticket.attention) throw new UserError('ticketWaitsForPerson')
+    if (humanInputWaiting(ticket)) throw new UserError('ticketHasUndeliveredHumanInput')
+    this.end(ticketId, 'executor', 'dropped', this.now(), `Retired without replay: ${reason.trim()}`, true)
+    return this.require(ticketId)
+  }
+  /** Reconcile durable close/succession facts. Returns the ticket only when this pass ended it. */
+  reconcile(ticketId: string): Ticket | undefined {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) return undefined
+    const closed = this.followsDone(ticket)
+    if (closed && (ticket.verifiedAt || ticket.coveredAt) && !this.unfinished(ticket, closed.at)) {
+      this.end(ticketId, 'executor', closed.outcome, closed.at)
+      return this.require(ticketId)
+    }
+    const successor = ticket.supersededBy ? this.repo.tickets.get(ticket.supersededBy) : undefined
+    const finished = successor?.ended && (successor.ended.outcome === 'completed' || successor.ended.outcome === 'merged' || successor.ended.retired)
+    if (finished && !ticket.attention && !humanInputWaiting(ticket)) {
+      return this.retire(ticketId, `Superseded by ${successor.id}, ended ${successor.ended!.outcome}`)
+    }
+    return undefined
+  }
+  /**
    * End a ticket with its outcome. `at` records when the ending fact happened, such as a PR merge, and `reason` says
    * why in words, by default the outcome. The ticket lets go (see `letGo`) of the messages its worker never received, and of
    * the person's messages it decides that its worker did not read before its latest report or turn end, the report that
    * ends the ticket included (see `readBefore`), and neither acknowledged, answered nor handed back: one may have come while
    * the worker wrote the report that ends the ticket, or after its turn ended, and either way it can no longer hand it back.
    */
-  end(ticketId: string, by: TicketEndBy, outcome: TicketOutcome, at = this.now(), reason?: string): void {
+  end(ticketId: string, by: TicketEndBy, outcome: TicketOutcome, at = this.now(), reason?: string, retired = false): void {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) return
     const stopping = ticket.assignments.filter(assignment => assignment.state !== 'ended')
     const why = reason && reason !== outcome ? { reason } : {}
+    const marked = retired ? { retired: true as const } : {}
     const until = readUntil(ticket)
     const waiting = this.triggersOf(ticket, ticket.undelivered)
     const left = this.untaken(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger'
       && (!readBefore(input, until) || ticket.undelivered.includes(input.id)) ? [input.id] : []))
     // An end dated earlier, such as a PR's merge, does not move the ticket's last change back.
-    ticket.ended = { at, by, outcome, ...why }; ticket.undelivered = []; ticket.updatedAt = this.now()
+    ticket.ended = { at, by, outcome, ...why, ...marked }; ticket.undelivered = []; ticket.updatedAt = this.now()
     delete ticket.attention; delete ticket.delivery
     // The Assignments the end stops end with it; the ticket's end says why.
     for (const assignment of stopping) { assignment.state = 'ended'; assignment.endedAt = at }
     this.repo.tickets.save(ticket)
     this.letGo(ticketId, waiting, left)
-    this.emit('ticket.ended', { ticketId, by, outcome, ...why })
+    this.emit('ticket.ended', { ticketId, by, outcome, ...why, ...marked })
     for (const assignment of stopping) this.options.executor.stop(ticket, assignment, reason ?? outcome)
   }
   /**

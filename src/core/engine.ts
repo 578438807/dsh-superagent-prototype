@@ -132,6 +132,10 @@ export class Engine {
    * @returns whether a continuation was started.
    */
   continueGoal(ticketId: string, items: readonly string[]): boolean { return this.repo.atomic(() => this.tickets.continueGoal(ticketId, items)) }
+  /** Settle one open ticket from durable close/succession facts; safe to call on every heartbeat and restart. */
+  reconcileTicket(ticketId: string): Ticket | undefined { return this.repo.atomic(() => this.tickets.reconcile(ticketId)) }
+  /** Retire a terminal failed/blocked ticket on concrete evidence, without replaying its work. */
+  retireTicket(ticketId: string, reason: string): Ticket { return this.repo.atomic(() => this.tickets.retire(ticketId, reason)) }
   /**
    * Queue a message for the Channel its purpose names: an acknowledgement or an answer goes where the person's message was
    * written, attention where the message that raised the question was, else, like a result, to the conversation the ticket
@@ -269,7 +273,7 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
 /** What the main Session asks of the Engine. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
 /** What people ask of the Engine, through the panel or the main Session. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'retireTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
