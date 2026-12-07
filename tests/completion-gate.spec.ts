@@ -32,11 +32,12 @@ it('keeps a ticket open when a ready report leaves one frozen item open, recordi
   expect(stored.assignments.at(-1)!.report!.summary).toContain('done items are not covered')
 })
 
-it('treats a ready report that leaves a frozen item out the same way, even when it lists no completion', async () => {
+it('refuses a ready report that omits completion, rather than silently recording it as progress', async () => {
   h = await startRuntime()
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归并补测试'), items)
-  const result = await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Fixed it.' })
-  expect(result).toMatchObject({ state: 'progress', uncovered: items })
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Fixed it.' }))
+    .rejects.toThrow('ready report needs completion')
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toBeUndefined()
   expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
 })
 
@@ -90,6 +91,18 @@ it('ends the ticket as merged when its last report already covered the frozen li
   await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Both parts delivered.',
     completion: items.map(item => ({ item, status: 'done', evidence: 'pnpm check' })) })
   h.runtime.engine.threadClosed({ source: 'github', id: '78' }, 'merged', new Date().toISOString())
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
+})
+
+it('ends as merged when an earlier ready report covered the list even if a later blocked report withdrew verifiedAt', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归并补测试'), items)
+  h.runtime.engine.bindThread(ticket.id, { source: 'github', id: '79' }, true)
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Both parts delivered.',
+    completion: items.map(item => ({ item, status: 'done', evidence: 'pnpm check' })) })
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Waiting for a person on an unrelated follow-up.' })
+  expect(h.runtime.store.tickets.get(ticket.id)!.verifiedAt).toBeUndefined()
+  h.runtime.engine.threadClosed({ source: 'github', id: '79' }, 'merged', new Date().toISOString())
   expect(h.runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
 })
 

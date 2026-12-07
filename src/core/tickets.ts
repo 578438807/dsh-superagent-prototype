@@ -90,10 +90,10 @@ export class Tickets extends EnginePart {
     return ticket
   }
   /**
-   * Record that a Thread open tickets follow closed, and end each one done with its Threads (see `followsDone`) only when its
-   * latest report is a `ready` one that accounted for the ticket's done list. A close is a milestone, not the goal met: a
-   * ticket whose work is unfinished, or whose latest report is not a verified `ready` one, keeps open and is told so
-   * (see `closeNote`), so a pull request merging never ends work by itself.
+   * Record that a Thread open tickets follow closed, and end each one done with its Threads (see `followsDone`) only when a
+   * report of its own has covered the ticket's done list. A later blocked or failed report can withdraw `verifiedAt`, but
+   * not the evidence an earlier ready report already carried; a merge with no covering report still keeps open and is told
+   * so (see `closeNote`), so a pull request merging never ends work by itself.
    */
   threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
     const closed = threadKey(thread)
@@ -104,7 +104,7 @@ export class Tickets extends EnginePart {
       this.repo.tickets.save(ticket)
       const done = this.followsDone(ticket)
       if (!done) continue
-      if (!this.unfinished(ticket, at) && ticket.verifiedAt) {
+      if (!this.unfinished(ticket, at) && (ticket.verifiedAt || ticket.coveredAt)) {
         // Work resumed after the close and finished ends now.
         const resumed = Date.parse(latestAssignment(ticket)?.createdAt ?? '') > Date.parse(at)
         this.end(ticket.id, 'executor', done.outcome, resumed ? this.now() : done.at)

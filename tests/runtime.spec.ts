@@ -7,8 +7,8 @@ import { delimiter, join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { Runtime } from '../src/app/runtime.ts'
-import { jobRegistry, done } from './fixtures/host.ts'
+import { HEARTBEAT_TEXT, Runtime } from '../src/app/runtime.ts'
+import { jobRegistry, done, seedFourQuestions } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
@@ -141,6 +141,10 @@ const relays = (sessionId: string) => deliveries.mock.calls.map(([call]) => call
   try { return JSON.parse(call.text) as Record<string, unknown> } catch { return { text: call.text } as Record<string, unknown> }
 })
 const MEMBER = 'ou_alice'
+it('does not ask the heartbeat to report failed or blocked tickets as stuck workers', () => {
+  expect(HEARTBEAT_TEXT).toContain('A ticket whose latest report is failed or blocked is waiting for a person, not a live worker stall')
+  expect(HEARTBEAT_TEXT).toContain('do not list it as stuck and do not restart it')
+})
 const CHAT = 'oc_team'
 function feishu(id: string, text: string, overrides: Record<string, unknown> = {}): Trigger {
   return feishuTrigger({ message_id: `om_${id}`, chat_id: CHAT, chat_type: 'group', sender_id: MEMBER, sender_type: 'user', content: text, create_time: String(Date.parse('2026-09-09T00:00:00Z') + Number(id.replace(/\D/g, '') || 0) * 1000), mentions: [{ id: 'ou_bot' }], ...overrides }, 'ou_bot', 'cli_bot')!
@@ -169,12 +173,13 @@ async function route(item: Record<string, unknown>): Promise<Record<string, unkn
   if (results[0]!.refused) throw new Error(String(results[0]!.refused))
   return results[0]!
 }
-async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归'), declaredTools?: string[]) {
+async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归'), declaredTools?: string[], seedEvidence = true) {
   await receive(trigger)
   expect(relays(runtime.masterId).some(item => item.trigger_id === trigger.id)).toBe(true)
   const result = await route({ kind: 'accept', trigger_id: trigger.id, title: '修复回归',
     worktree_name: worktreeName, acknowledgement: '收到，修复回归。', done_when: ['修复回归'], ...(declaredTools ? { tools: declaredTools } : {}) })
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
+  if (seedEvidence) seedFourQuestions(ticket.id, ticket.execution!.directory)
   return { trigger, ticket, sessionId: `worker-${ticket.id}` }
 }
 beforeEach(async () => {
@@ -1827,7 +1832,8 @@ it('runs a launch that fails for a passing reason again on the launch backoff th
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: 'exit 3' } })
   answers[prepareKey('exit 3')] = new Error('fatal: unable to access: The requested URL returned error: 503')
   const before = runs()
-  const prepared = await acceptedTicket(feishu('40', '@bot 修 prepare', { root_id: undefined }))
+  // No report-evidence files here: prepare cleanup must see the empty ticket directory it leaves on a failed prepare.
+  const prepared = await acceptedTicket(feishu('40', '@bot 修 prepare', { root_id: undefined }), undefined, false)
   await runtime.idle()
   expect(runtime.store.tickets.get(prepared.ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('503') })
   expect(runs()).toBe(before + 1)

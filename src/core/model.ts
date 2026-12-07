@@ -390,6 +390,12 @@ export interface Ticket {
    */
   verifiedAt?: string
   /**
+   * When a non-idle `ready` report last covered the whole done list. Unlike `verifiedAt` it survives a later blocked or failed
+   * report, because a followed Thread closing can rely on the evidence that report carried. `verifiedAt` still governs
+   * scheduling, so withdrawn coverage does not keep a stalled ticket alive.
+   */
+  coveredAt?: string
+  /**
    * The host's own continuations of this ticket: when the last one started, how many ran in a row without the done list
    * shrinking, and how many items were left then. A worker that stops early is started again rather than prodded by a person.
    */

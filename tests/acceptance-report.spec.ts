@@ -1,5 +1,5 @@
 /** Host-side acceptance on a worker's ready report: the verdict, the rule_run row it writes, and the extension budget. */
-import { writeFileSync } from 'node:fs'
+import { rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { feishu, startRuntime, type Host, done } from './fixtures/host.ts'
@@ -37,6 +37,17 @@ it('turns a ready report into failed when a hard check rejects it, records the r
   const runs = h.runtime.store.ruleRuns.recent('gated', 5)
   expect(runs).toHaveLength(1)
   expect(runs[0]).toMatchObject({ ruleId: 'gated', ticketId: ticket.id, hardPassed: false, softPassed: false })
+})
+
+it('turns a ready report into failed when the four-questions evidence is missing', async () => {
+  const { ticket, sessionId } = await gatedTicket([])
+  rmSync(join(ticket.execution!.directory, 'outputs/four-questions', `${ticket.id}.json`), { force: true })
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done, no evidence.' })
+  const after = h.runtime.store.tickets.get(ticket.id)!
+  expect(after.ended).toBeUndefined()
+  const report = after.assignments.at(-1)!.report!
+  expect(report.state).toBe('failed')
+  expect(report.summary).toContain('Four-questions gate failed')
 })
 
 it('passes a ready report whose hard checks hold, ending the ticket and recording a passing run', async () => {

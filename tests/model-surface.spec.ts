@@ -23,6 +23,7 @@ import { SettingsSchema } from '../src/policy.ts'
 import { feishuKind, feishuTrigger } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { testMachine } from './fixtures/deployment.ts'
+import { seedFourQuestions } from './fixtures/host.ts'
 
 type Role = 'orchestrator' | 'worker'
 interface Surface { where: string; owner: string; role: Role | 'both'; text: string }
@@ -201,6 +202,10 @@ async function drive(host: Host) {
   await run(master, 'orchestrator_ticket_note', { ticket_id: a, text: 'Ticket B changes the same settings page.' })
   await runtime.pump()
   await runtime.idle()
+  for (const id of [a, b]) {
+    const ticket = runtime.store.tickets.get(id)!
+    seedFourQuestions(id, ticket.execution!.directory)
+  }
   await run(workerA, 'orchestrator_report', { state: 'ready', summary: 'Done.', completion: [{ item: '修好回归', status: 'done', evidence: 'tests pass' }] })
   await runtime.receive(feishu('2', '再加一个按钮', { mentions: [], root_id: 'om_1' }))
   await vi.waitFor(async () => {
