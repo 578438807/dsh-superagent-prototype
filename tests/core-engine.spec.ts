@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Engine, MemoryRepositories, UserError, followupOwners, key, latestAssignment, liveTicket, runningAssignment, ticketOutcome, ticketStage,
+import { Engine, MemoryRepositories, UserError, followupOwners, key, latestAssignment, liveTicket, runningAssignment, succession, ticketOutcome, ticketStage,
   waitsForPerson } from '../src/core/index.ts'
 import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
 
@@ -1702,6 +1702,71 @@ describe('ignores from the card', () => {
     // Accepting an inferred candidate still takes an assessment's matched rules.
     h.engine.receive(trigger('5', { actor: guest })); h.engine.reevaluate('5'); h.pump()
     expect(() => h.engine.decide('5', { kind: 'accept', title: 'Fix', scope: 'small', reason: 'chat' })).toThrow(new UserError('notExplicit'))
+  })
+})
+
+describe('terminal ticket reconciliation and retirement', () => {
+  const reported = (h: ReturnType<typeof harness>, id = '1', thread = 't1') => {
+    const ticketId = accepted(h, id, thread).ticketId!
+    h.read(ticketId)
+    h.engine.report(ticketId, { state: 'failed', summary: 'terminal evidence is recorded' })
+    return h.repo.tickets.get(ticketId)!
+  }
+
+  it('retires a failed ticket with evidence without creating a successor or replaying work', () => {
+    const h = harness()
+    const ticket = reported(h)
+    h.repo.tickets.save({ ...ticket, inputs: [...ticket.inputs, {
+      id: 'host-merge-text', kind: 'text' as const, at: '2026-09-23T00:00:10Z', text: 'github:214 merged; merge alone is not coverage',
+    }], undelivered: ['host-merge-text'] })
+    expect(() => h.engine.retireTicket(ticket.id, '')).toThrow(UserError)
+    const retired = h.engine.retireTicket(ticket.id, 'defect ledger has no open work; the audit is retained as evidence')
+    expect(retired.ended).toMatchObject({ outcome: 'dropped', retired: true })
+    expect(h.engine.retireTicket(ticket.id, 'same evidence again').ended?.retired).toBe(true)
+    expect(succession(h.repo.tickets.list()).orphans).toEqual([])
+    expect(h.repo.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'dropped', retired: true })
+    expect(h.executor.start).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not retire a running ticket, pending person decision, or undelivered human input', () => {
+    const running = harness()
+    const active = accepted(running).ticketId!
+    expect(() => running.engine.retireTicket(active, 'not terminal')).toThrow(UserError)
+
+    const waiting = harness()
+    const blocked = reported(waiting)
+    waiting.repo.tickets.save({ ...blocked, attention: { id: 'attention-1', question: 'person must decide' } })
+    expect(() => waiting.engine.retireTicket(blocked.id, 'must not stop a pending decision')).toThrow(UserError)
+
+    const unread = harness()
+    const ticket = reported(unread)
+    const human = { id: 'human-input', kind: 'trigger' as const, triggerId: 'human-trigger', at: '2026-09-23T00:00:09Z', human: true as const }
+    unread.repo.tickets.save({ ...ticket, inputs: [...ticket.inputs, human], undelivered: ['human-input'] })
+    expect(() => unread.engine.retireTicket(ticket.id, 'must not drop unread human input')).toThrow(UserError)
+  })
+
+  it('reconciles a merged covered ticket and a finished successor, but leaves unfinished work alone', () => {
+    const h = harness()
+    const merged = reported(h)
+    h.engine.bindThread(merged.id, { source: 'gh', id: 'pr-cleanup' }, true)
+    h.engine.threadClosed({ source: 'gh', id: 'pr-cleanup' }, 'merged', '2026-09-23T00:00:40Z')
+    h.repo.tickets.save({ ...h.repo.tickets.get(merged.id)!, coveredAt: '2026-09-23T00:00:41Z' })
+    expect(h.repo.tickets.open().some(item => item.id === merged.id)).toBe(true)
+    expect(h.engine.reconcileTicket(merged.id)?.ended).toMatchObject({ outcome: 'merged' })
+    expect(h.engine.reconcileTicket(merged.id)).toBeUndefined()
+
+    const predecessor = reported(h, '2', 't2')
+    const successorId = accepted(h, '3', 't3').ticketId!
+    h.repo.tickets.save({ ...h.repo.tickets.get(predecessor.id)!, supersededBy: successorId })
+    h.read(successorId)
+    h.engine.report(successorId, { state: 'ready', summary: 'replacement goal completed' })
+    expect(h.engine.reconcileTicket(predecessor.id)?.ended).toMatchObject({ outcome: 'dropped', retired: true })
+    expect(succession(h.repo.tickets.list()).orphans.map(item => item.ticket)).not.toContain(predecessor.id)
+
+    const current = harness()
+    const active = accepted(current).ticketId!
+    expect(current.engine.reconcileTicket(active)).toBeUndefined()
+    expect(current.repo.tickets.open().some(item => item.id === active)).toBe(true)
   })
 })
 

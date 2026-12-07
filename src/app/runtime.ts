@@ -4,7 +4,7 @@ const HEARTBEAT_MS = 10 * 60_000
 /** How often one Thread's request is queued again after its Eval ran out, per day: a broken assessor must not be asked forever. */
 const RECOVER_TRIES = 3
 /** The wake-up text: a check, not a job. */
-export const HEARTBEAT_TEXT = 'Heartbeat: read outputs/failures for today, triage what is stuck, and update the state board. A ticket whose latest report is failed or blocked is waiting for a person, not a live worker stall: do not list it as stuck and do not restart it unless a new person message asks. Also run python scripts/loop_liveness.py --hours 6: a job reported did-not-run means it never started, not that nothing was stuck. Zero tickets at a trigger time is an alarm; failures/ and live-ticket counts cannot show it. Do not open a ticket for this message.'
+export const HEARTBEAT_TEXT = 'Heartbeat: read outputs/failures for today, triage what is stuck, and update the state board. Reconcile terminal tickets first: a merged and evidence-complete close, a finished successor, or concrete proof that no work remains is retired without replay; a running ticket, pending person decision, or undelivered human message is never retired. Use orchestrator_ticket_retire only with that evidence. Retry only work that still needs completion. A ticket whose latest report is failed or blocked is waiting for a person, not a live worker stall: do not list it as stuck and do not restart it unless a new person message asks. Also run python scripts/loop_liveness.py --hours 6: a job reported did-not-run means it never started, not that nothing was stuck. Zero tickets at a trigger time is an alarm; failures/ and live-ticket counts cannot show it. Do not open a ticket for this message.'
 /** Ten minutes before the window closes, ask for the daily summary even while tickets are still open. */
 const DAILY_SUMMARY_TEXT = 'Daily summary: the window closes soon. Write outputs/daily-summary/<yyyyMMdd>.md for today: one-line conclusion, what each post did, what was found, at most three decisions each with an A/B option and a default action, and the system state. Do not open a ticket for this message.'
 import { Service, type Context } from '@deepseek-ai/cordis'
@@ -275,6 +275,9 @@ export class Runtime extends Service implements SourceHost {
    */
   supervise(): void {
     if (this.closing() || this.paused()) return
+    // Reconcile durable terminal facts before any retry: a merged/evidence-complete close, a finished successor, or an
+    // explicitly retired ticket leaves the active queue here instead of waking a worker again.
+    for (const ticket of this.store.tickets.open()) this.engine.reconcileTicket(ticket.id)
     for (const ticket of this.store.tickets.open()) {
       const items = uncoveredDone(ticket.mandate.done_when, latestReport(ticket)?.completion)
       if (items.length > 0) this.engine.continueGoal(ticket.id, items)
