@@ -3,7 +3,7 @@
  * allowed member Alice (`ou_alice`), listened chat `oc_team`, and `auto` eval mode. Stop it with `stop()`.
  */
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { vi, type Mock } from 'vitest'
@@ -135,6 +135,20 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
 }
 
 /** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
+/** Write a fixture ticket's valid four-questions evidence and matching tool-search ledger; tests can remove them on purpose. */
+export function seedFourQuestions(ticketId: string, cwd: string) {
+  mkdirSync(join(cwd, 'outputs', 'four-questions'), { recursive: true })
+  writeFileSync(join(cwd, 'outputs', 'four-questions', `${ticketId}.json`), JSON.stringify({
+    ticket: ticketId, at: new Date().toISOString(),
+    q1_classic: { name: 'fixture classic problem', why_this_name: 'keeps the artifact realistic' },
+    q2_standard_fix: { what: 'reuse the existing fixture', source: 'tests/fixtures/host.ts' },
+    q3_existing_tools: { searched: [{ where: 'fixture catalog', keywords: ['four questions'], hits: 1, shortlist: ['fixture catalog'] }], usable: ['fixture catalog'] },
+    q4_self_build: { needed: false },
+  }, null, 2))
+  mkdirSync(join(cwd, 'catalog'), { recursive: true })
+  writeFileSync(join(cwd, 'catalog', 'tool-search-ledger.json'), JSON.stringify([{ ticket: ticketId, at: new Date().toISOString(), queries: [{ where: 'fixture catalog', keywords: ['four questions'], hits: 1, shortlist: ['fixture catalog'] }] }], null, 2))
+}
+
 export async function startRuntime(seed?: (store: Store) => void) {
   const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
@@ -283,6 +297,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
     const result = await route({ kind: 'accept', trigger_id: trigger.id, title: `Fix ${trigger.id}`, worktree_name: 'fix-regression', acknowledgement: '收到，修复回归。', done_when })
     await runtime.idle()
     const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
+    seedFourQuestions(ticket.id, ticket.execution!.directory)
     return { trigger, ticket, sessionId: `worker-${ticket.id}` }
   }
   async function api(method: string, path: string, json?: unknown) {

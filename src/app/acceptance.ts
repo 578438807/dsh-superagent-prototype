@@ -339,6 +339,50 @@ function readJson(path: string): unknown {
   try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return undefined }
 }
 
+/** Require the ticket's four-questions artifact and its matching tool-search ledger before any ready report counts. */
+export function checkFourQuestions(cwd: string, ticketId: string): Verdict {
+  const fail = (reason: string): Verdict => ({ passed: false, reasons: [reason], invalid: [] })
+  const file = absolute(`outputs/four-questions/${ticketId}.json`, cwd)
+  const doc = readJson(file) as Record<string, any> | undefined
+  if (!doc) return fail(`four-questions: missing or invalid ${file}`)
+  if (doc.ticket !== ticketId) return fail(`four-questions: ticket must be ${ticketId}`)
+  if (typeof doc.at !== 'string' || !doc.at.trim()) return fail('four-questions: at is required')
+  for (const [question, fields] of [
+    ['q1_classic', ['name', 'why_this_name']],
+    ['q2_standard_fix', ['what', 'source']],
+  ] as const) {
+    for (const field of fields) {
+      if (typeof doc[question]?.[field] !== 'string' || !doc[question][field].trim())
+        return fail(`four-questions: ${question}.${field} is required`)
+    }
+  }
+  const searches = doc.q3_existing_tools?.searched
+  if (!Array.isArray(searches) || !searches.length)
+    return fail('four-questions: q3_existing_tools.searched must not be empty')
+  for (const [index, search] of searches.entries()) {
+    if (typeof search?.where !== 'string' || !search.where.trim()
+      || !Array.isArray(search.keywords) || !search.keywords.length
+      || typeof search.hits !== 'number' || !Number.isFinite(search.hits) || search.hits < 0
+      || !Array.isArray(search.shortlist))
+      return fail(`four-questions: invalid q3_existing_tools.searched[${index}]`)
+  }
+  if (!Array.isArray(doc.q3_existing_tools?.usable))
+    return fail('four-questions: q3_existing_tools.usable must be an array')
+  if (typeof doc.q4_self_build?.needed !== 'boolean')
+    return fail('four-questions: q4_self_build.needed must be boolean')
+
+  const ledgerFile = absolute('catalog/tool-search-ledger.json', cwd)
+  const ledger = readJson(ledgerFile) as Record<string, any>[] | undefined
+  const recorded = Array.isArray(ledger) && ledger.some(row => row?.ticket === ticketId
+    && Array.isArray(row.queries) && row.queries.some((query: any) =>
+      typeof query?.where === 'string' && query.where.trim()
+      && Array.isArray(query.keywords) && query.keywords.length
+      && typeof query.hits === 'number' && Number.isFinite(query.hits) && query.hits >= 0
+      && Array.isArray(query.shortlist)))
+  if (!recorded) return fail(`four-questions: no valid tool-search ledger for ${ticketId} in ${ledgerFile}`)
+  return { passed: true, reasons: [], invalid: [] }
+}
+
 /**
  * Check a ticket's declared plan against its rule's approval classes. A class the rule never allows fails outright; a class
  * that needs a person fails until `catalog/approvals.jsonl` holds that ticket's approval for it. No plan means nothing was

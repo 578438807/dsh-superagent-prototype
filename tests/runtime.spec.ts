@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, expectTypeOf, it, vi
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
-import { jobRegistry, done } from './fixtures/host.ts'
+import { jobRegistry, done, seedFourQuestions } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
@@ -175,6 +175,7 @@ async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归'), dec
   const result = await route({ kind: 'accept', trigger_id: trigger.id, title: '修复回归',
     worktree_name: worktreeName, acknowledgement: '收到，修复回归。', done_when: ['修复回归'], ...(declaredTools ? { tools: declaredTools } : {}) })
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
+  seedFourQuestions(ticket.id, ticket.execution!.directory)
   return { trigger, ticket, sessionId: `worker-${ticket.id}` }
 }
 beforeEach(async () => {
