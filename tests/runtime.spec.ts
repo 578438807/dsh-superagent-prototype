@@ -7,7 +7,7 @@ import { delimiter, join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { Runtime } from '../src/app/runtime.ts'
+import { HEARTBEAT_TEXT, Runtime } from '../src/app/runtime.ts'
 import { jobRegistry, done, seedFourQuestions } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
@@ -141,6 +141,10 @@ const relays = (sessionId: string) => deliveries.mock.calls.map(([call]) => call
   try { return JSON.parse(call.text) as Record<string, unknown> } catch { return { text: call.text } as Record<string, unknown> }
 })
 const MEMBER = 'ou_alice'
+it('does not ask the heartbeat to report failed or blocked tickets as stuck workers', () => {
+  expect(HEARTBEAT_TEXT).toContain('A ticket whose latest report is failed or blocked is waiting for a person, not a live worker stall')
+  expect(HEARTBEAT_TEXT).toContain('do not list it as stuck and do not restart it')
+})
 const CHAT = 'oc_team'
 function feishu(id: string, text: string, overrides: Record<string, unknown> = {}): Trigger {
   return feishuTrigger({ message_id: `om_${id}`, chat_id: CHAT, chat_type: 'group', sender_id: MEMBER, sender_type: 'user', content: text, create_time: String(Date.parse('2026-09-09T00:00:00Z') + Number(id.replace(/\D/g, '') || 0) * 1000), mentions: [{ id: 'ou_bot' }], ...overrides }, 'ou_bot', 'cli_bot')!
