@@ -123,13 +123,20 @@ tool_request: z.array(z.object({ tool: z.string().trim().min(1).max(60),
         // `no_new_work` ends a loop window, so it only counts when the summary names what was checked: a bare "nothing new"
         // is neither a reason nor a way past acceptance, and is recorded as an ordinary report.
         const idle = args.state === 'ready' && args.no_new_work === true && idleReason(summary)
+        let fourqPassed = true
         // A ready report must leave the four-questions evidence and its tool-search ledger. An idle round is exempt.
         if (state === 'ready' && !idle) {
           const fourQuestions = checkFourQuestions(current.execution?.directory || host.stateDir, ticketId)
           if (!fourQuestions.passed) {
+            fourqPassed = false
             state = 'failed'
             summary = `${summary}\n\nFour-questions gate failed: ${fourQuestions.reasons.join(' | ')}`
           }
+        }
+        // A ready report that omits completion cannot be checked against the done list, and downgrading it silently lets a
+        // worker believe it reported ready. Refuse the call instead, so the model resends the same report with the claims.
+        if (args.state === 'ready' && !args.no_new_work && fourqPassed && !args.completion?.length) {
+          throw new Error("A ready report needs completion: one entry per frozen done item, each 'done' or 'waived' with its evidence. Read the ticket card's done list and resend the report with completion.")
         }
         // Approval classes are the host's own guard on what the work may touch: the plan's declared actions are checked
         // before anything else, so a ticket cannot carry a never-allowed or unapproved action into a ready report.

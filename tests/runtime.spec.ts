@@ -173,13 +173,13 @@ async function route(item: Record<string, unknown>): Promise<Record<string, unkn
   if (results[0]!.refused) throw new Error(String(results[0]!.refused))
   return results[0]!
 }
-async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归'), declaredTools?: string[]) {
+async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归'), declaredTools?: string[], seedEvidence = true) {
   await receive(trigger)
   expect(relays(runtime.masterId).some(item => item.trigger_id === trigger.id)).toBe(true)
   const result = await route({ kind: 'accept', trigger_id: trigger.id, title: '修复回归',
     worktree_name: worktreeName, acknowledgement: '收到，修复回归。', done_when: ['修复回归'], ...(declaredTools ? { tools: declaredTools } : {}) })
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
-  seedFourQuestions(ticket.id, ticket.execution!.directory)
+  if (seedEvidence) seedFourQuestions(ticket.id, ticket.execution!.directory)
   return { trigger, ticket, sessionId: `worker-${ticket.id}` }
 }
 beforeEach(async () => {
@@ -1832,7 +1832,8 @@ it('runs a launch that fails for a passing reason again on the launch backoff th
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: 'exit 3' } })
   answers[prepareKey('exit 3')] = new Error('fatal: unable to access: The requested URL returned error: 503')
   const before = runs()
-  const prepared = await acceptedTicket(feishu('40', '@bot 修 prepare', { root_id: undefined }))
+  // No report-evidence files here: prepare cleanup must see the empty ticket directory it leaves on a failed prepare.
+  const prepared = await acceptedTicket(feishu('40', '@bot 修 prepare', { root_id: undefined }), undefined, false)
   await runtime.idle()
   expect(runtime.store.tickets.get(prepared.ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('503') })
   expect(runs()).toBe(before + 1)

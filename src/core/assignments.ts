@@ -161,6 +161,9 @@ export class Assignments extends EnginePart {
     // idle turn does not, or a person's thanks arriving after the report would erase the verification a merge ends on.
     if (state === 'ready') ticket.verifiedAt = at
     else if (state === 'progress' || state === 'blocked' || state === 'failed') delete ticket.verifiedAt
+    // A close can still rely on an earlier ready report that covered the whole done list: a later blocked or failed report
+    // withdraws `verifiedAt` for scheduling, not the evidence a merged PR may end on.
+    if (state === 'ready' && !report.no_new_work) ticket.coveredAt = at
     ticket.updatedAt = at
     // A worker that reports progress with need_more asks for another assignment; the Executor tool already checked the rule budget.
     if (state === 'progress' && report.need_more) {
