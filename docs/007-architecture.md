@@ -431,6 +431,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/model-route.spec.ts` | The route a worker's Session really ran on: recorded on the ticket as `ranOn` and shown on its card, and a `ready` report from a route the ticket does not pin is stored as `blocked` |
 | `tests/succession.spec.ts` | Store-wide cleanup of tickets whose work no successor took over: a `blocked` or handed-back ticket is listed until the work continues, and one whose goal was met never is |
 | `tests/goal-continuation.spec.ts` | The host continuing an open ticket on its own: uncovered done items start the worker again after its cooldown, a person it waits on is left alone, and its limit stops the same items spinning |
+| `tests/terminal-retirement.spec.ts` | Terminal-ticket retirement on the real Runtime: the same-origin retire route's protections and idempotency, a restart reconciling a close the previous process missed, later startups and heartbeat passes leaving the settled ticket alone, and the report-time reconcile |
 | `tests/extension.spec.ts` | A worker asking for one more assignment, and the rule budget that decides it |
 | `tests/contract-terms.spec.ts` | The terms of the acceptance contract shared by rules, reports and the panel |
 | `tests/failures.spec.ts` | The failure ledger's line format and append behaviour |
