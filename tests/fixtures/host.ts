@@ -149,8 +149,7 @@ export function seedFourQuestions(ticketId: string, cwd: string) {
   writeFileSync(join(cwd, 'catalog', 'tool-search-ledger.json'), JSON.stringify([{ ticket: ticketId, at: new Date().toISOString(), queries: [{ where: 'fixture catalog', keywords: ['four questions'], hits: 1, shortlist: ['fixture catalog'] }] }], null, 2))
 }
 
-export async function startRuntime(seed?: (store: Store) => void) {
-  const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
+export async function startRuntime(seed?: (store: Store) => void, directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))) {
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
   const repository = { default_branch: 'master', permissions: { push: true } }
   vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : repository)
@@ -307,7 +306,8 @@ export async function startRuntime(seed?: (store: Store) => void) {
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
-  async function stop() { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
+  /** `keep` preserves the state directory so a second startRuntime over it exercises a real restart. */
+  async function stop({ keep = false } = {}) { await runtime.stop(); vi.restoreAllMocks(); if (!keep) rmSync(directory, { recursive: true, force: true }) }
   /** The Session's model takes its next step, which takes the messages steered in since its last. */
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
