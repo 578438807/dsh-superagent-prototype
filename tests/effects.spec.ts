@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { Effects, Later } from '../src/app/effects.ts'
+import { AGING_MS, Effects, Later } from '../src/app/effects.ts'
 import { Store } from '../src/app/store.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { deferred } from './fixtures/async.ts'
@@ -204,4 +204,23 @@ it('reports a failure of the queue itself under its kind, until a dispatch of th
 it('refuses a second handler for a kind', () => {
   effects.handle('relay', async () => {})
   expect(() => effects.handle('relay', async () => {})).toThrow('The relay effects already have a handler')
+})
+
+it('runs a lower-ranked row after the higher-ranked ones, and ages a waiting row past its rank so it cannot starve', async () => {
+  const order: string[] = []
+  // One at a time, so the order the rows are taken in is the order they run in.
+  effects.handle('launch', async payload => { order.push(payload.assignmentId) }, {
+    limit: () => 1, rank: value => (JSON.parse(value) as { ticketId: string }).ticketId === 'review' ? 1 : 0 })
+  const launch = (ticketId: string, assignmentId: string) => ({ ticketId, assignmentId })
+  effects.enqueue('launch', 'r1', launch('review', 'review'))
+  effects.enqueue('launch', 'w1', launch('work', 'work'))
+  await effects.idle()
+  expect(order).toEqual(['work', 'review'])
+  // The review row waited a full aging window and then a little more, so it now runs ahead of work queued since.
+  order.length = 0
+  effects.enqueue('launch', 'r2', launch('review', 'old-review'))
+  clock += AGING_MS + 1
+  effects.enqueue('launch', 'w2', launch('work', 'fresh-work'))
+  await effects.idle()
+  expect(order).toEqual(['old-review', 'fresh-work'])
 })

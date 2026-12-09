@@ -1,5 +1,5 @@
 /** A model requirement is evidence from the Session, not a claim in a report: the ticket records the route that ran. */
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host | undefined
@@ -71,4 +71,29 @@ it('keeps enforcing the done list when the ticket pins no route, so a fixed mode
     completion: [{ item: '修好回归', status: 'done' }] })
   expect(result).toMatchObject({ state: 'progress', uncovered: ['修好回归'] })
   expect(h.runtime.store.tickets.get(ticket.id)!.ranOn).toMatchObject({ model: 'sn-deepseek-v4-1-flash-1017' })
+})
+
+it('moves an existing worker Session onto a changed executor model at its next launch, so a change reaches in-flight work', async () => {
+  h = await startRuntime()
+  const save = async (model: { provider: string; model: string; reasoningEffort?: string }) => {
+    const executor = h!.runtime.store.settings().executor
+    await h!.runtime.settings.save('executor', { ...executor, model }, h!.runtime.store.blockRevision('executor'), 'panel')
+  }
+  await save(KIMI)
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归'), ['修好回归'])
+  // A Session that already ran: it holds the route it took, which is what a real one keeps across a launch.
+  const events: { type: string; data: unknown }[] = [{ type: 'model/selection', data: KIMI }]
+  const agent = h.agents.get(sessionId) as unknown as { session: Record<string, unknown> }
+  agent.session = { id: sessionId, snapshotEvents: () => events,
+    requestHeader: () => ({ config: events.filter(event => event.type === 'model/selection').at(-1)!.data }),
+    append: (type: string, data: unknown) => { events.push({ type, data }) } }
+  const held = () => events.filter(event => event.type === 'model/selection').at(-1)!.data as { provider: string; model: string }
+  expect(held()).toMatchObject({ model: 'raccoon/sn-kimi-k3-1-pro' })
+  // The ticket stops on a question, so a person can retry it: that retry launches the same worker Session again.
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Need a decision.', human_action: 'Which branch?' })
+  // The setting moves while the ticket is in flight; the launch of its next assignment is what has to pick it up.
+  await save(FLASH)
+  h.runtime.engine.retryTicket(ticket.id)
+  await h.runtime.idle()
+  expect(held()).toMatchObject({ provider: 'raccoon', model: 'sn-deepseek-v4-1-flash-1017' })
 })
