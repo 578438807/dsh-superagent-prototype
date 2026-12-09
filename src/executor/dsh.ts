@@ -34,6 +34,8 @@ const BACKGROUND_LIMIT_MS = 30 * 60_000
 const SHUTDOWN_STOP_MS = 10_000
 /** How long a worker that goes on after a passing failure waits for a worker slot, or for processing to resume, between looks. */
 const SLOT_WAIT_MS = 5000
+/** A ticket title naming review work, which queues behind new work; see `DshExecutor.launchRank`. */
+const REVIEW_TITLE = /复核|review/i
 /** True when an input comes from a person (a non-context human trigger or a direct text input such as a status request). */
 const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ? !!input.human && !input.context : input?.kind === 'text'
 /**
@@ -272,9 +274,9 @@ export class DshExecutor implements Executor {
   constructor(private readonly host: ExecutorHost) {
     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
       () => host.store.settings().executor.maxWorkers)
-    // Each launch reserves a worker slot so launches run concurrently while slots are free.
+    // Each launch reserves a worker slot so launches run concurrently while slots are free; a review ticket ranks below real work.
     host.effects.handle('launch', payload => this.launchQueued(payload), { limit: () => host.paused() ? 0 : this.slots.launches(),
-      retry: [1000, 60_000] })
+      retry: [1000, 60_000], rank: value => this.launchRank(value) })
     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
     host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
   }
@@ -357,9 +359,9 @@ export class DshExecutor implements Executor {
         }
         const input = ticket.inputs.find(item => item.id === inputId)
         try {
-          // Recreate the worker session if it was externally deleted.
+          // Recreate the worker session if it was externally deleted, on the route configured now rather than the one it had.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker', false, ticket.model)
+            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker', true, ticket.model)
           }
           if (input) await this.deliverInput(ticket, assignment, input)
         } catch (error) {
@@ -488,7 +490,11 @@ export class DshExecutor implements Executor {
     }
     if (!current()) return
     const sessionId = workerSessionId(ticket.id)
-    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker', this.roleModelChanged(sessionId), ticket.model)
+    // `changed: true` on every launch, not only when this process saw `executor.model` move: the worker Session keeps the route
+    // it took when it was first created, and a Session outlives a process (and a bundle reload), so the route the Session holds
+    // is the only durable record of what it was launched with. `initializeRoleModel` compares that route with the current
+    // setting and appends a selection only when they differ, which makes this idempotent and keeps a person's pick in place.
+    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker', true, ticket.model)
     if (!current()) return
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)
@@ -518,12 +524,16 @@ export class DshExecutor implements Executor {
       () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
   }
-  /** Whether the stored `executor.model` changed since this process launched the worker of `sessionId`, so its next turn uses it. */
-  private roleModelChanged(sessionId: string): boolean {
-    const seen = this.launchedWith.get(sessionId)
-    if (seen === undefined) return false
-    const model = this.host.store.settings().executor.model
-    return (seen?.provider ?? null) !== (model?.provider ?? null) || (seen?.model ?? null) !== (model?.model ?? null)
+  /**
+   * The queue rank of a queued `launch`, from its stored payload: a review ticket (its title says 复核 or review) ranks one
+   * below the rest, so real work takes the free worker slots first, while `Effects` ages it forward so it cannot starve.
+   */
+  private launchRank(value: string): number {
+    try {
+      const { ticketId } = JSON.parse(value) as { ticketId?: string }
+      const title = ticketId ? this.host.store.tickets.get(ticketId)?.title ?? '' : ''
+      return REVIEW_TITLE.test(title) ? 1 : 0
+    } catch { return 0 }
   }
   /** Returns the stored ticket for `agent` when it is a worker session, or undefined otherwise. */
   private ticketOf(agent: Agent): Ticket | undefined {
@@ -613,11 +623,6 @@ export class DshExecutor implements Executor {
     const ticket = this.host.store.tickets.get(ticketId)
     return ticket ? workerStall(ticket, this.busy(ticketId), this.host.store.settings().executor.stallMinutes, at) : undefined
   }
-  /**
-   * The role model this worker was launched with. The bundle's reload remounts this fiber while the workers go on, so only a
-   * launch in this process can tell a changed `executor.model` apart from a policy taken before the change.
-   */
-  private readonly launchedWith = new Map<string, RoleModel | null>()
   /** Runs background worker event handling and updates the `worker` health entry on failure or recovery. */
   private background(work: Promise<void>): Promise<void> {
     const { health } = this.host

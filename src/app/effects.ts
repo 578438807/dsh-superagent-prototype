@@ -5,6 +5,11 @@
 export class Later extends Error {}
 /** Consecutive failures before an effect kind reports an error, matching the Sources poll failure threshold. */
 export const FAILURES_BEFORE_ERROR = 3
+/**
+ * How long waiting offsets one rank step, so a low-ranked row that waited this long runs ahead of a fresh higher-ranked one.
+ * This is the aging half of priority scheduling: without it, work that always ranks below new work never runs.
+ */
+export const AGING_MS = 10 * 60_000
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { Store } from './store.ts'
 
@@ -33,10 +38,15 @@ interface Handler<K extends EffectKind> {
   ordered: boolean
   /** When true, repeated failures do not mark the effect kind's health entry as `error` (used when failures are already surfaced on a ticket). */
   quiet: boolean
+  /**
+   * The row's queue rank, 0 for normal work, from its stored payload; a higher rank waits while lower-ranked rows are due, and
+   * `AGING_MS` of waiting cancels one rank step so nothing starves.
+   */
+  rank?: (value: string) => number
 }
-type Options<K extends EffectKind> = Partial<Pick<Handler<K>, 'limit' | 'retry' | 'ordered' | 'quiet'>>
+type Options<K extends EffectKind> = Partial<Pick<Handler<K>, 'limit' | 'retry' | 'ordered' | 'quiet' | 'rank'>>
 /** `seq` preserves the row's queue position; `generation` increments on payload updates so a running attempt does not delete a newer payload. */
-interface Row { key: string; value: string; seq: number; generation: number; attempts: number; due: number }
+interface Row { key: string; value: string; seq: number; generation: number; attempts: number; due: number; since: string | null }
 type Task = { kind: EffectKind; key: string; done: Promise<void> }
 
 /**
@@ -67,8 +77,9 @@ export class Effects {
   handle<K extends EffectKind>(kind: K, run: Handler<K>['run'], options: Options<K> = {}): void {
     if (this.handlers.has(kind)) throw new Error(`The ${kind} effects already have a handler`)
     this.health.set(kind, this.board.claim(kind))
-    const { limit = () => 1, retry = [2000, 60_000], ordered = false, quiet = false } = options
-    this.handlers.set(kind, { run, limit: ordered ? () => Math.min(1, limit()) : limit, retry, ordered, quiet } as unknown as Handler<never>)
+    const { limit = () => 1, retry = [2000, 60_000], ordered = false, quiet = false, rank } = options
+    this.handlers.set(kind, { run, limit: ordered ? () => Math.min(1, limit()) : limit, retry, ordered, quiet,
+      ...rank ? { rank } : {} } as unknown as Handler<never>)
     this.report(kind)
     this.kick()
   }
@@ -107,18 +118,38 @@ export class Effects {
         const running = new Set([...this.tasks].filter(task => task.kind === kind).map(task => task.key))
         // Ordered kinds block behind their oldest row even when it is not yet due; limit() is queried only after ready rows exist.
         const rows = (handler.ordered
-          ? this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1').all(kind)
-          : this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq LIMIT ?')
+          ? this.store.db.prepare('SELECT key, value, seq, generation, attempts, due, since FROM effect WHERE kind = ? ORDER BY seq LIMIT 1').all(kind)
+          : this.store.db.prepare('SELECT key, value, seq, generation, attempts, due, since FROM effect WHERE kind = ? AND due <= ? ORDER BY seq LIMIT ?')
             .all(kind, this.now(), 16 + running.size)) as unknown as Row[]
         const ready = handler.ordered && running.size ? [] : rows.filter(row => row.due <= this.now() && !running.has(row.key))
-        let room = ready.length ? handler.limit() - running.size : 0
-        for (const row of ready) {
+        // Rows are fetched in queue order and then ranked, so the window bounds how far a rank can reach; a launch queue this long
+        // would need the rank in SQL, which it does not: a slot frees at most every few seconds.
+        const ranked = this.ranked(handler, ready)
+        let room = ranked.length ? handler.limit() - running.size : 0
+        for (const row of ranked) {
           if (room-- <= 0) break
           this.run(kind, handler, row)
         }
         if (this.broken.delete(kind)) this.report(kind)
       } catch (error) { this.failed(kind, error) }
     }
+  }
+  /**
+   * The ready rows in the order they run: its rank first, where the time already waited cancels one rank step per `AGING_MS`, so
+   * a row that always ranks below new work still runs once it waited long enough. A kind with no `rank` keeps queue order.
+   */
+  private ranked(handler: Handler<never>, rows: Row[]): Row[] {
+    const { rank } = handler
+    if (!rank || rows.length < 2) return rows
+    const at = this.now()
+    const score = (row: Row): number => {
+      let step = 0
+      try { step = rank(row.value) } catch { /* A payload this rank cannot read keeps the normal rank. */ }
+      return step * AGING_MS - (row.since ? at - Date.parse(row.since) : 0)
+    }
+    return rows.map((row, index) => ({ row, index, score: score(row) }))
+      .sort((left, right) => left.score - right.score || left.index - right.index)
+      .map(item => item.row)
   }
   private run(kind: EffectKind, handler: Handler<never>, row: Row): void {
     const task: Task = { kind, key: row.key, done: Promise.resolve() }
