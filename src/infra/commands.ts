@@ -2,6 +2,7 @@
 import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { promisify } from 'node:util'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { Deployment } from '../deployment.ts'
 
@@ -28,6 +29,12 @@ export function shimArgsFor(program: string, args: string[], platform: NodeJS.Pl
  */
 export class CliError extends Error {
   constructor(message: string, readonly code?: number, readonly exitCode?: number) { super(message) }
+}
+const TRANSIENT_TRANSPORT = /tls handshake timeout|i\/o timeout|unexpected eof|(?:^|\s)eof(?:$|\s)|econnreset|etimedout|eai_again|connection (?:reset|refused)|network is unreachable|temporary failure in name resolution|no such host|timed out after \d+ s/i
+const API_WRITE_FLAG = /^(?:--method|-X|--input|-f|-F|--field|--raw-field)/
+function retryableRead(args: string[], error: unknown): boolean {
+  return args[0] === 'api' && !args.some(arg => API_WRITE_FLAG.test(arg))
+    && error instanceof CliError && error.code === undefined && TRANSIENT_TRANSPORT.test(error.message)
 }
 /** Extracts a sanitized error from a failed subprocess without echoing argv, which may contain message text. */
 export function commandError(error: unknown, program = 'command'): Error {
@@ -87,8 +94,17 @@ export class Commands {
       return stdout
     } catch (error) { throw commandError(error, program) }
   }
-  /** Runs the agent's GitHub CLI and parses its JSON output; callers should prefer `api`, which is restricted to the configured repository and validates output. */
-  async gh<T>(args: string[]): Promise<T> { return JSON.parse(await this.run(this.deployment.github.cli, args)) as T }
+  /** Runs the agent's GitHub CLI and parses JSON; idempotent API reads retry transient transport failures, never writes or HTTP errors. */
+  async gh<T>(args: string[]): Promise<T> { return JSON.parse(await this.ghOutput(args)) as T }
+  private async ghOutput(args: string[]): Promise<string> {
+    for (let attempt = 1; ; attempt++) {
+      try { return await this.run(this.deployment.github.cli, args) }
+      catch (error) {
+        if (attempt === 3 || !retryableRead(args, error)) throw error
+        await delay(250 * 2 ** (attempt - 1), undefined, { signal: this.signal })
+      }
+    }
+  }
   /**
    * Calls the GitHub API on a path within the configured repository, validating JSON output when a schema is provided
    * or returning raw CLI output (such as raw files or `--include` headers) when omitted.
@@ -97,7 +113,7 @@ export class Commands {
   async api<T>(schema: z.ZodType<T>, path: string, ...flags: string[]): Promise<T>
   async api(path: string, ...flags: string[]): Promise<string>
   async api<T>(schema: z.ZodType<T> | string, ...rest: string[]): Promise<T | string> {
-    if (typeof schema === 'string') return this.run(this.deployment.github.cli, ['api', this.path(schema), ...rest])
+    if (typeof schema === 'string') return this.ghOutput(['api', this.path(schema), ...rest])
     const [path = '', ...flags] = rest
     return schema.parse(await this.gh(['api', this.path(path), ...flags]))
   }

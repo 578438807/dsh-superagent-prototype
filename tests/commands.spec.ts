@@ -153,6 +153,32 @@ describe('Channels', () => {
 
 describe('GitHub calls', () => {
   const commands = () => new Commands(() => deployment, {}, new AbortController().signal)
+  it('retries transient transport failures on idempotent reads, including pagination', async () => {
+    const value = commands()
+    const run = vi.spyOn(value, 'run')
+    run.mockRejectedValueOnce(new CliError('Get https://api.github.com: net/http: TLS handshake timeout', undefined, 1)).mockResolvedValueOnce('[]')
+    await expect(value.api(z.array(z.unknown()), 'issues/comments?per_page=1')).resolves.toEqual([])
+    expect(run).toHaveBeenCalledTimes(2)
+    run.mockRejectedValueOnce(new CliError('gh.exe timed out after 90 s', undefined, 1)).mockResolvedValueOnce('[[{"id":1}]]')
+    await expect(value.pages(z.looseObject({ id: z.number() }), 'issues/12/comments?per_page=100')).resolves.toEqual([{ id: 1 }])
+    expect(run).toHaveBeenCalledTimes(4)
+    run.mockRejectedValueOnce(new CliError('Get https://api.github.com: net/http: TLS handshake timeout', undefined, 1)).mockResolvedValueOnce('HTTP/2 200\n\n[]')
+    await expect(value.api('issues/comments?per_page=1', '--include')).resolves.toBe('HTTP/2 200\n\n[]')
+    expect(run).toHaveBeenCalledTimes(6)
+  })
+  it('does not retry writes, HTTP errors or persistent transport failures indefinitely', async () => {
+    const value = commands()
+    const run = vi.spyOn(value, 'run')
+    run.mockRejectedValue(new CliError('net/http: TLS handshake timeout', undefined, 1))
+    await expect(value.api(z.unknown(), 'issues/8/comments', '--method', 'POST', '-f', 'body=Done')).rejects.toThrow('TLS handshake timeout')
+    expect(run).toHaveBeenCalledTimes(1)
+    run.mockClear().mockRejectedValue(new CliError('gh: HTTP 400', 400, 1))
+    await expect(value.api(z.unknown(), 'issues/comments?since=bad')).rejects.toMatchObject({ code: 400 })
+    expect(run).toHaveBeenCalledTimes(1)
+    run.mockClear().mockRejectedValue(new CliError('read tcp: i/o timeout', undefined, 1))
+    await expect(value.api(z.unknown(), 'issues/12')).rejects.toThrow('i/o timeout')
+    expect(run).toHaveBeenCalledTimes(3)
+  })
   it('go only to paths inside the configured repository, and validate what GitHub answers', async () => {
     const value = commands()
     const run = vi.spyOn(value, 'run').mockResolvedValue('{"number":12,"title":"Login fails","extra":true}')
