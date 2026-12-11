@@ -1,5 +1,5 @@
 /** Compact, bounded model-facing projections of triggers, tickets, threads, and decisions; full texts stay behind readable resources. */
-import { latestReport, reasonText, threadKey, ticketStage, type Decision, type Mandate, type Thread, type Ticket, type TicketInput,
+import { completionState, latestReport, reasonText, threadKey, ticketStage, type Decision, type Mandate, type Thread, type Ticket, type TicketInput,
   type Trigger, type TriggerDisposition, type WorkerStall } from '../core/index.ts'
 import { pullOf } from '../sources/github-pull.ts'
 import { batchLine, inputResource } from '../executor/dsh.ts'
@@ -28,7 +28,9 @@ export function ticketCard(ticket: Ticket, stall?: WorkerStall) {
   const { attention } = ticket
 return { ticket_id: ticket.id, title: ticket.title, state: stall ? 'idle' : cardState(ticket), strength: ticket.mandate.strength,
     ...(stall ? { stall } : {}),
-    ...(ticket.mandate.done_when?.length ? { done_when: ticket.mandate.done_when } : {}),
+    // The done list and what is still uncovered travel with every card, so a handoff or a notice cannot describe the ticket
+    // without the items that keep it open.
+    ...completionState(ticket),
     // The route the worker's Session really ran on, next to the route the ticket requires, so a mismatch is visible on the card.
     ...(ticket.ranOn ? { ran_on: ticket.ranOn, ...(ticket.model ? { model: ticket.model } : {}) } : {}),
     ...(pullOf(ticket) ? { pr_number: pullOf(ticket) } : {}), ...(ended ? { ended } : {}),

@@ -222,3 +222,27 @@ it('sends one stop for a double click on Confirm', async () => {
   await act(async () => { confirm.click(); confirm.click() })
   expect(server.requests.filter(request => request.path === 'tickets/t1/stop')).toHaveLength(1)
 })
+
+it('shows the done list on a Ticket page with the items still unfinished, so a completion claim can be checked', async () => {
+  at({ page: 'execution', id: 't1' })
+  server.ticketDetails.t1 = { ...server.ticketDetails.t1!, done_when: ['修好回归', '补上测试'], unfinished: ['补上测试'], waived: [] }
+  await mount()
+  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['完成情况', '授权详情', '未送达的输入', '订阅的线程'])
+  const section = document.querySelectorAll('.dt-section')[0]!
+  expect(section.querySelector('.dt-count')?.textContent).toBe('1')
+  expect(section.textContent).toContain(zh.completionUnfinished)
+  expect(section.textContent).toContain('补上测试')
+  expect(section.textContent).not.toContain(zh.completionCovered)
+})
+
+it('keeps a waived item on the Ticket page with its reason once every done item is accounted for', async () => {
+  at({ page: 'execution', id: 't1' })
+  server.ticketDetails.t1 = { ...server.ticketDetails.t1!, done_when: ['修好回归', '补上测试'], unfinished: [],
+    waived: [{ item: '补上测试', why: '仓库没有测试运行器' }] }
+  await mount()
+  const section = document.querySelectorAll('.dt-section')[0]!
+  expect(section.querySelector('.dt-count')?.textContent).toBe('0')
+  expect(section.textContent).toContain(zh.completionWaived)
+  expect(section.textContent).toContain('仓库没有测试运行器')
+  expect(section.textContent).toContain(zh.completionCovered)
+})

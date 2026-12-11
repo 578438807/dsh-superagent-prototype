@@ -153,6 +153,19 @@ export function TicketPage({ id }: { id: string }) {
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
+    {data.done_when?.length ? <Section title={t('ticketCompletion')} count={data.unfinished.length}>
+      <ul className="dt-list">
+        {data.unfinished.map(item => <li key={item} className="dt-row">
+          <Dot state="warning" />
+          <div className="dt-row-main"><div className="dt-row-title">{item}</div><Hint>{t('completionUnfinished')}</Hint></div>
+        </li>)}
+        {data.waived.map(entry => <li key={entry.item} className="dt-row">
+          <Dot state="idle" />
+          <div className="dt-row-main"><div className="dt-row-title">{entry.item}</div><Hint>{t('completionWaived')} · {entry.why}</Hint></div>
+        </li>)}
+      </ul>
+      {!data.unfinished.length && <Hint>{t('completionCovered')}</Hint>}
+    </Section> : null}
     <MandateDetails ticket={data} actor={actor} />
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>
       <Hint>{data.deliveryError ? t('inputRetryHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>
