@@ -135,8 +135,12 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
 }
 
 /** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
-/** Write a fixture ticket's valid four-questions evidence and matching tool-search ledger; tests can remove them on purpose. */
-export function seedFourQuestions(ticketId: string, cwd: string) {
+/**
+ * Write a fixture ticket's valid four-questions evidence and matching tool-search ledger; tests can remove or reshape them
+ * on purpose. The ledger defaults to the object document a repository actually writes (`{ rows: [...] }`), because a bare
+ * array root is only the legacy shape: seeding only that hid a gate that rejected every real ledger.
+ */
+export function seedFourQuestions(ticketId: string, cwd: string, shape: 'document' | 'array' = 'document') {
   mkdirSync(join(cwd, 'outputs', 'four-questions'), { recursive: true })
   writeFileSync(join(cwd, 'outputs', 'four-questions', `${ticketId}.json`), JSON.stringify({
     ticket: ticketId, at: new Date().toISOString(),
@@ -146,7 +150,8 @@ export function seedFourQuestions(ticketId: string, cwd: string) {
     q4_self_build: { needed: false },
   }, null, 2))
   mkdirSync(join(cwd, 'catalog'), { recursive: true })
-  writeFileSync(join(cwd, 'catalog', 'tool-search-ledger.json'), JSON.stringify([{ ticket: ticketId, at: new Date().toISOString(), queries: [{ where: 'fixture catalog', keywords: ['four questions'], hits: 1, shortlist: ['fixture catalog'] }] }], null, 2))
+  const rows = [{ ticket: ticketId, at: new Date().toISOString(), queries: [{ where: 'fixture catalog', keywords: ['four questions'], hits: 1, shortlist: ['fixture catalog'] }] }]
+  writeFileSync(join(cwd, 'catalog', 'tool-search-ledger.json'), JSON.stringify(shape === 'array' ? rows : { note: 'fixture ledger', rows, queries: [], notes: [] }, null, 2))
 }
 
 export async function startRuntime(seed?: (store: Store) => void, directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))) {
