@@ -39,15 +39,20 @@ it('turns a ready report into failed when a hard check rejects it, records the r
   expect(runs[0]).toMatchObject({ ruleId: 'gated', ticketId: ticket.id, hardPassed: false, softPassed: false })
 })
 
-it('turns a ready report into failed when the four-questions evidence is missing', async () => {
+it('refuses a ready report once for missing four-questions evidence, then records the repeat as failed', async () => {
   const { ticket, sessionId } = await gatedTicket([])
   rmSync(join(ticket.execution!.directory, 'outputs/four-questions', `${ticket.id}.json`), { force: true })
-  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done, no evidence.' })
+  const report = { state: 'ready', summary: 'Done, no evidence.' }
+  // One bounded repair attempt: the call is refused with the exact reason and records nothing, so the worker can repair its
+  // evidence and resend in the same run.
+  await expect(h.runTool(sessionId, 'orchestrator_report', report)).rejects.toThrow(/Four-questions gate: .*missing or invalid/)
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toBeUndefined()
+  // A second refusal is recorded, so a repair can neither loop nor turn the failure into a silent pass.
+  await h.runTool(sessionId, 'orchestrator_report', report)
   const after = h.runtime.store.tickets.get(ticket.id)!
   expect(after.ended).toBeUndefined()
-  const report = after.assignments.at(-1)!.report!
-  expect(report.state).toBe('failed')
-  expect(report.summary).toContain('Four-questions gate failed')
+  expect(after.assignments.at(-1)!.report!.state).toBe('failed')
+  expect(after.assignments.at(-1)!.report!.summary).toContain('Four-questions gate failed')
 })
 
 it('passes a ready report whose hard checks hold, ending the ticket and recording a passing run', async () => {

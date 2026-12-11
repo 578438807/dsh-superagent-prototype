@@ -38,6 +38,8 @@ export interface ExecutorToolsHost {
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket, agent?: Agent): Tool[] {
   const ticketId = ticket.id
+  /** Ready reports already refused once for the four-questions gate, by Assignment, so each Assignment gets one repair attempt. */
+  const gateRepairs = new Set<string>()
   return [
     readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
       true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
@@ -128,6 +130,15 @@ tool_request: z.array(z.object({ tool: z.string().trim().min(1).max(60),
         if (state === 'ready' && !idle) {
           const fourQuestions = checkFourQuestions(current.execution?.directory || host.stateDir, ticketId)
           if (!fourQuestions.passed) {
+            // One bounded repair attempt per Assignment: refuse this report with the exact reason, so the worker fixes the
+            // evidence and resends in the same run instead of the ticket dying as `failed` with no worker left. The second
+            // refusal is recorded as failed below, so a repair can neither loop nor turn a failure into a silent pass.
+            const attempt = `${ticketId}:${current.assignments.at(-1)?.id ?? 'none'}`
+            if (!gateRepairs.has(attempt)) {
+              gateRepairs.add(attempt)
+              throw new Error(`Four-questions gate: ${fourQuestions.reasons.join(' | ')}. Fix that evidence and resend the same report; a second failure is recorded as failed.`)
+            }
+            gateRepairs.delete(attempt)
             fourqPassed = false
             state = 'failed'
             summary = `${summary}\n\nFour-questions gate failed: ${fourQuestions.reasons.join(' | ')}`

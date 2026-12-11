@@ -339,6 +339,45 @@ function readJson(path: string): unknown {
   try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return undefined }
 }
 
+/**
+ * The rows a tool-search ledger document holds: the canonical object `{ rows: [...] }` the repository writes, or a bare
+ * array of rows an older ledger used. Reading both keeps this gate agreeing with `scripts/four_questions_gate.py`, which
+ * accepts them too; unwrapping only one of them is what turned a whole repository's ready reports into failures.
+ */
+function ledgerRows(ledger: unknown): Record<string, any>[] | undefined {
+  if (Array.isArray(ledger)) return ledger
+  const rows = (ledger as { rows?: unknown } | undefined)?.rows
+  return Array.isArray(rows) ? rows : undefined
+}
+
+/** One recorded search is evidence when it names where it looked, what it asked, how many hits came back, and the shortlist. */
+function validQuery(query: any): boolean {
+  return typeof query?.where === 'string' && Boolean(query.where.trim())
+    && Array.isArray(query.keywords) && query.keywords.length > 0
+    && typeof query.hits === 'number' && Number.isFinite(query.hits) && query.hits >= 0
+    && Array.isArray(query.shortlist)
+}
+
+/** A ledger row counts for a ticket when it is that ticket's row and carries at least one valid recorded search. */
+function validRow(row: any, ticketId: string): boolean {
+  return row?.ticket === ticketId && Array.isArray(row.queries) && row.queries.some(validQuery)
+}
+
+/**
+ * Where a ticket's searches actually sit when the ledger holds them in a shape the gate does not read, so a failing
+ * report names the one edit that fixes it instead of repeating `no valid tool-search ledger` until the worker gives up.
+ */
+function ledgerHint(ledger: unknown, ticketId: string): string {
+  if (Array.isArray(ledger)) return ''
+  const document = ledger as { rows?: unknown; queries?: unknown } | undefined
+  const hints: string[] = []
+  if (Array.isArray(document?.rows) && document.rows.some((row: any) => row?.ticket === ticketId && !Array.isArray(row.queries)))
+    hints.push('the ticket has flat rows[] entries, which need a queries[] array on the row')
+  if (Array.isArray(document?.queries) && document.queries.some((query: any) => query?.ticket === ticketId))
+    hints.push("the ticket's searches are in the top-level queries[], which the gate does not read")
+  return hints.length ? ` (${hints.join('; ')})` : ''
+}
+
 /** Require the ticket's four-questions artifact and its matching tool-search ledger before any ready report counts. */
 export function checkFourQuestions(cwd: string, ticketId: string): Verdict {
   const fail = (reason: string): Verdict => ({ passed: false, reasons: [reason], invalid: [] })
@@ -372,14 +411,9 @@ export function checkFourQuestions(cwd: string, ticketId: string): Verdict {
     return fail('four-questions: q4_self_build.needed must be boolean')
 
   const ledgerFile = absolute('catalog/tool-search-ledger.json', cwd)
-  const ledger = readJson(ledgerFile) as Record<string, any>[] | undefined
-  const recorded = Array.isArray(ledger) && ledger.some(row => row?.ticket === ticketId
-    && Array.isArray(row.queries) && row.queries.some((query: any) =>
-      typeof query?.where === 'string' && query.where.trim()
-      && Array.isArray(query.keywords) && query.keywords.length
-      && typeof query.hits === 'number' && Number.isFinite(query.hits) && query.hits >= 0
-      && Array.isArray(query.shortlist)))
-  if (!recorded) return fail(`four-questions: no valid tool-search ledger for ${ticketId} in ${ledgerFile}`)
+  const ledger = readJson(ledgerFile)
+  const recorded = Boolean(ledgerRows(ledger)?.some(row => validRow(row, ticketId)))
+  if (!recorded) return fail(`four-questions: no valid tool-search ledger for ${ticketId} in ${ledgerFile}${ledgerHint(ledger, ticketId)}`)
   return { passed: true, reasons: [], invalid: [] }
 }
 

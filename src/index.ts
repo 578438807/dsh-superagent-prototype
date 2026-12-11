@@ -47,3 +47,5 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
 export * from './core/index.ts'
+/** The four-questions gate's predicate, exported so a regression harness can run the built bundle against real worktrees. */
+export { checkFourQuestions } from './app/acceptance.ts'
