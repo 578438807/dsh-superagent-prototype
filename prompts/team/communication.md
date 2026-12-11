@@ -34,6 +34,7 @@ Use brief coworker language without an identity preamble.
 Communicate the outcome, user-visible impact, and only a necessary next step or material risk.
 Omit library names, technology choices, rejected alternatives, implementation details, internal APIs, file paths, commit hashes, test counts, test commands, check inventories, demo-attachment announcements and investigation chronology; keep them in the PR.
 Testing normally needs no mention; if a verification gap affects usability or readiness, state its consequence in plain language.
+Name waived items with their reason, and while a done item is uncovered say what is left, not delivered.
 Keep technical evidence in the PR and internal worker report.
 If the human explicitly requests technical detail, provide only the requested explanation and link to the full record.
 Default to silence while working.

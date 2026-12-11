@@ -170,6 +170,21 @@ export function uncoveredDone(frozen: readonly string[] | undefined, completion:
 }
 
 /**
+ * The ticket's done list as it stands: the frozen items a report proved, the items it waived with a reason, and the items
+ * still unfinished. Derived on every read from the latest report, so nobody keeps a second ledger that can drift, and the
+ * panel, the orchestrator cards and the host's continuation all speak from the same shape.
+ */
+export function completionState(ticket: Ticket): {
+  done_when?: string[]; unfinished: string[]; waived: { item: string; why: string }[]
+} {
+  const frozen = ticket.mandate.done_when
+  const completion = latestReport(ticket)?.completion ?? []
+  const waived = completion.filter(entry => entry.status === 'waived')
+    .map(entry => ({ item: entry.item, why: (entry.evidence ?? '').trim() }))
+  return { ...(frozen?.length ? { done_when: frozen } : {}), unfinished: uncoveredDone(frozen, completion), waived }
+}
+
+/**
  * Whether a ticket's work ended without its goal met and no running worker can continue it: a person stopped it, its worker
  * handed it back (`dropped`), or its last report failed or was blocked and no Assignment runs. Such a ticket needs a successor
  * ticket to take the work over, which the successor records on it as `supersededBy`.

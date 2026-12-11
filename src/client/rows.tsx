@@ -24,6 +24,8 @@ export function TicketLine({ ticket, question, onChanged, context }: {
         {ticket.threads.map(thread => <ThreadChip key={thread.key} thread={thread} />)}
         {context && <ContextTag />}
         {ticket.undelivered > 0 && <LabelValue label={t('ticketUndeliveredLabel')} value={ticket.undelivered} />}
+        {ticket.unfinished.length > 0 && <Tag tone="warning" title={t('ticketUnfinishedHint')}>
+          {t('ticketUnfinished', { count: ticket.unfinished.length })}</Tag>}
         {note ? <span className={note.error ? 'dt-ticket-note dt-ticket-note-error' : 'dt-ticket-note'} title={note.text}>{note.text}</span>
           : <When at={ticket.updatedAt} />}
       </div>

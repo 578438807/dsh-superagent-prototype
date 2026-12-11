@@ -132,3 +132,31 @@ it('keeps the frozen list on the ticket across a follow-up assignment, so a resu
   expect(after.mandate.done_when).toEqual(items)
   expect(after.inputs.filter(input => input.kind === 'trigger')).toHaveLength(1)
 })
+it('shows the unfinished items on the ticket page and the orchestrator card until they are covered', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归并补测试'), items)
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '回归修好了。',
+    completion: [{ item: items[0], status: 'done', evidence: 'pnpm vitest run tests/regression.spec.ts 通过' }] })
+  const card = await h.runTool(h.runtime.masterId, 'orchestrator_read', { resource: `ticket/${ticket.id}` }) as
+    { done_when?: string[]; unfinished?: string[] }
+  expect(card.done_when).toEqual(items)
+  expect(card.unfinished).toEqual([items[1]])
+  const page = await h.api('GET', `tickets/${ticket.id}`)
+  expect(page.status).toBe(200)
+  const view = page.body as { done_when?: string[]; unfinished?: string[] }
+  expect(view.done_when).toEqual(items)
+  expect(view.unfinished).toEqual([items[1]])
+})
+
+it('keeps a waived item visible with its reason and clears the unfinished list once every item is covered', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归并补测试'), items)
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '回归修好，测试补不了。',
+    completion: [{ item: items[0], status: 'done', evidence: 'pnpm vitest run 通过' },
+      { item: items[1], status: 'waived', evidence: '仓库没有测试运行器' }] })
+  const card = await h.runTool(h.runtime.masterId, 'orchestrator_read', { resource: `ticket/${ticket.id}` }) as
+    { unfinished?: string[]; waived?: { item: string; why: string }[] }
+  expect(card.unfinished).toEqual([])
+  expect(card.waived).toEqual([{ item: items[1], why: '仓库没有测试运行器' }])
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeDefined()
+})
