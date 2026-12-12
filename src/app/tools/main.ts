@@ -4,6 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
+import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema } from '../../policy.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, DoneWhenSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
@@ -294,7 +295,14 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       schema: z.object({
         block: z.enum(['policy', 'eval', 'executor', 'pause', 'source']).describe('pause pauses or resumes processing: new Evals, dispatch and replies.'),
         source: z.string().min(1).optional().describe('With block source: the Source instance id, such as github or feishu.'),
-        value: z.unknown().describe('The whole block; a Source takes { enabled, config }, pause takes { paused }.'),
+        value: z.union([
+          z.object({ paused: z.boolean() }),
+          z.object({ enabled: z.boolean(), config: z.unknown() }),
+          EvalConfigSchema,
+          PolicyConfigSchema,
+          // Last, because it passes unknown keys through: the specific blocks above claim their own shape first.
+          ExecutorConfigSchema,
+        ]).describe('The whole block, with the types its schema declares: a number is a number and an array is an array, never a quoted string. A Source takes { enabled, config }, pause takes { paused }.'),
         revision: z.number().int().nonnegative().describe('The block\'s revision; pause ignores it.'),
       }).strict()
         .refine(args => (args.block === 'source') === (args.source !== undefined), 'source names the Source instance, with block source only'),
