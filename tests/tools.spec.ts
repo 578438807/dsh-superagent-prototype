@@ -307,6 +307,19 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id', as
   expect(await save({ block: 'pause', value: { paused: true }, revision: 0 })).toEqual({ paused: true })
 })
 
+it('declares the block value types the model must send, and refuses a value that quotes them', async () => {
+  const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', args)
+  const registered = h.tools.get(h.runtime.masterId)!.get('orchestrator_settings_save')! as unknown as
+    { parameters: { properties: { value: { anyOf: { properties: Record<string, { type?: string }> }[] } } } }
+  const branches = registered.parameters.properties.value.anyOf
+  expect(branches.at(-1)!.properties).toMatchObject({ maxWorkers: { type: 'integer' }, stallMinutes: { type: 'integer' }, blockedCommands: { type: 'array' } })
+  expect(branches.find(branch => 'timeoutSeconds' in branch.properties)!.properties.timeoutSeconds).toMatchObject({ type: 'integer' })
+  const executor = h.runtime.store.settings().executor, revision = h.runtime.store.blockRevision('executor')
+  await expect(save({ block: 'executor', value: { ...executor, maxWorkers: '10', blockedCommands: '' }, revision })).rejects.toThrow(/expected (number|array)/)
+  expect(await save({ block: 'executor', value: { ...executor, maxWorkers: 10 }, revision })).toMatchObject({ saved: true })
+  expect(h.runtime.store.settings().executor.maxWorkers).toBe(10)
+})
+
 it('previews a prompt configuration without saving it, and saves one only against the revision it edits', async () => {
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', args)
   const config = { ...h.runtime.prompts.current().config, scope: 'Finish what was asked.' }
