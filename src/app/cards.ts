@@ -31,8 +31,9 @@ return { ticket_id: ticket.id, title: ticket.title, state: stall ? 'idle' : card
     // The done list and what is still uncovered travel with every card, so a handoff or a notice cannot describe the ticket
     // without the items that keep it open.
     ...completionState(ticket),
-    // The route the worker's Session really ran on, next to the route the ticket requires, so a mismatch is visible on the card.
-    ...(ticket.ranOn ? { ran_on: ticket.ranOn, ...(ticket.model ? { model: ticket.model } : {}) } : {}),
+    // The route the worker's Session really ran on, next to the route the ticket requires, so a mismatch is visible on the card;
+    // a pinned route shows before its worker has reported, so the main Session sees what it pinned.
+    ...(ticket.ranOn ? { ran_on: ticket.ranOn } : {}), ...(ticket.model ? { model: ticket.model } : {}),
     ...(pullOf(ticket) ? { pr_number: pullOf(ticket) } : {}), ...(ended ? { ended } : {}),
     ...(attention ? { attention: { question: attention.question, ...attention.triggerId ? { trigger_id: attention.triggerId } : {} } } : {}),
     ...(ticket.tools?.length ? { tools: ticket.tools } : {}),

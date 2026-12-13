@@ -42,8 +42,10 @@ interface Skill { name: string; description: string; content: string }
 // rulings, repair tickets, worker plan/state board) and the context-nudge instruction became part of the
 // prompts: the text is operational, not padding. Raised again from 61_000 when orchestrator_settings_save
 // declared the types of the block value it takes: without them the model quotes its numbers and arrays,
-// and the host refuses the save.
-const BUDGET: Record<Role, number> = { orchestrator: 62_000, worker: 41_500 }
+// and the host refuses the save. Raised again from 62_000 for orchestrator_ticket_model, the one tool that
+// pins or clears the worker route of a single ticket on a person's request: without it the only way to run
+// one ticket on another model is the shared executor model, which moves every ticket at once.
+const BUDGET: Record<Role, number> = { orchestrator: 62_300, worker: 41_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'

@@ -2,14 +2,14 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
-  from '../../core/index.ts'
-import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema } from '../../policy.ts'
+import { UserError, followupOwners, key, reasonText, routeText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople, type WorkerRoute } from '../../core/index.ts'
+import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, RoleModelSchema, type RoleModel } from '../../policy.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, DoneWhenSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
+import { resolveRoleModel } from '../role-models.ts'
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
@@ -20,10 +20,10 @@ const RoutingNoteSchema = z.string().trim()
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
 export interface MainToolsHost {
   readonly context: Context
-  readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
+  readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'pinModel'> & EngineForPeople
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
-  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
+  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry' | 'applyRoute'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
@@ -119,10 +119,20 @@ function invalid(item: RouteItem): string | undefined {
 }
 type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[] }
 /**
+ * Resolve a route the main Session pins on a ticket, refusing one the host cannot run rather than pinning a model that would
+ * fail every step; the ticket keeps the route the host resolved, so a report compares against what really runs.
+ */
+async function pinnedRoute(host: MainToolsHost, model: RoleModel): Promise<WorkerRoute> {
+  try {
+    const resolved = await resolveRoleModel(host.context, model)
+    return { provider: resolved.provider, model: resolved.model, ...(resolved.reasoningEffort ? { reasoningEffort: String(resolved.reasoningEffort) } : {}) }
+  } catch (error) { throw new UserError('modelUnavailable', { block: 'ticket', error: error instanceof Error ? error.message : String(error) }) }
+}
+/**
  * Carry out one routing decision as its Engine command, in a transaction of its own. `decided` holds the Triggers that this
  * call's earlier items decided, with their batches.
  */
-function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string, string>): Routed | { refused: string } {
+async function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string, string>): Promise<Routed | { refused: string }> {
   const note = item.note ? { note: item.note } : {}
   // A Trigger an earlier item decided went with that item's Decision, also as a member of its batch.
   // A stop of it for another ticket is the Engine's to judge.
@@ -167,28 +177,68 @@ function routeTool(host: MainToolsHost): Tool {
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
     execute: async ({ decisions }) => {
       const decided = new Map<string, string>()
-      const results = decisions.map(item => {
+      const results: Record<string, unknown>[] = []
+      for (const item of decisions) {
         const head = { trigger_id: item.trigger_id, kind: item.kind }
         const problem = invalid(item)
-        if (problem) return { ...head, refused: problem }
+        if (problem) { results.push({ ...head, refused: problem }); continue }
         try {
-          const result = route(host, item, decided)
-          if ('refused' in result) return { ...head, ...result }
+          const result = await route(host, item, decided)
+          if ('refused' in result) { results.push({ ...head, ...result }); continue }
           for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
           const ticket = result.ticketId ? host.store.tickets.get(result.ticketId) : undefined
-          return { ...head, ...(result.decision ? { decision: result.decision } : {}), reason: result.reason,
-            ...(ticket ? { ticket: ticketCard(ticket) } : {}) }
+          results.push({ ...head, ...(result.decision ? { decision: result.decision } : {}), reason: result.reason,
+            ...(ticket ? { ticket: ticketCard(ticket) } : {}) })
         } catch (error) {
-          if (error instanceof UserError) return { ...head, refused: error.message }
+          if (error instanceof UserError) { results.push({ ...head, refused: error.message }); continue }
           host.context.logger.warn('dsh-superagent could not route trigger %s: %s', item.trigger_id, String(error))
-          return { ...head, refused: `Not recorded: ${error instanceof Error ? error.message : String(error)}; retry this item` }
+          results.push({ ...head, refused: `Not recorded: ${error instanceof Error ? error.message : String(error)}; retry this item` })
         }
-      })
+      }
       host.requestPass()
       return { results }
     },
   })
 }
+/** The type a JSON Schema node declares for a value, or undefined when it declares none (a union, a passthrough key). */
+function declaredType(node: unknown): string | undefined {
+  const type = (typeof node === 'object' && node !== null ? (node as { type?: string | string[] }).type : undefined)
+  return typeof type === 'string' ? type : Array.isArray(type) && type.length === 1 ? type[0] : undefined
+}
+/**
+ * Rewrites a scalar a model quoted into the type the block's own JSON Schema declares for it, so a save is never refused for
+ * `"10"` where the schema says `integer`, or `""` where it says `array`. A value the schema gives no type for, or that does not
+ * parse as the declared type, is left as it is for the block's schema to judge.
+ */
+export function unquote(value: unknown, node: unknown): unknown {
+  const type = declaredType(node)
+  const schema = (typeof node === 'object' && node !== null ? node : {}) as { properties?: Record<string, unknown>; items?: unknown }
+  if (typeof value === 'string') {
+    const text = value.trim()
+    if (type === 'number' || type === 'integer') { const parsed = Number(text); return text !== '' && Number.isFinite(parsed) ? parsed : value }
+    if (type === 'boolean' && (text === 'true' || text === 'false')) return text === 'true'
+    if (type === 'array') {
+      if (text === '') return []
+      try { const parsed: unknown = JSON.parse(text); return Array.isArray(parsed) ? unquote(parsed, node) : value } catch { return value }
+    }
+    return value
+  }
+  if (Array.isArray(value)) return schema.items ? value.map(item => unquote(item, schema.items)) : value
+  if (value !== null && typeof value === 'object' && schema.properties) {
+    return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, unquote(item, schema.properties![name])]))
+  }
+  return value
+}
+/** What each settings block's value is parsed with, and the JSON Schema the model is shown for it. */
+const BLOCK_VALUE = {
+  pause: z.object({ paused: z.boolean() }),
+  source: z.object({ enabled: z.boolean(), config: z.unknown() }),
+  eval: EvalConfigSchema,
+  policy: PolicyConfigSchema,
+  executor: ExecutorConfigSchema,
+} as const
+const BLOCK_JSON = Object.fromEntries(Object.entries(BLOCK_VALUE)
+  .map(([block, schema]) => [block, z.toJSONSchema(schema, { reused: 'inline' })])) as Record<keyof typeof BLOCK_VALUE, unknown>
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
 export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
@@ -227,6 +277,22 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       execute: async args => {
         host.engine.note(args.ticket_id, args.text)
         return routed(host, { reason: 'Noted for the worker', ticketId: args.ticket_id })
+      },
+    }),
+    tool({
+      name: 'orchestrator_ticket_model',
+      description: 'Pin or clear the worker route of one open ticket, only when a person asked for that model; null follows the shared executor model again. A step that started keeps its route; a loaded worker Session moves at its next step.',
+      schema: z.object({
+        ticket_id: z.string(),
+        model: RoleModelSchema.nullish(),
+      }).strict(),
+      execute: async args => {
+        const model = args.model ? await pinnedRoute(host, args.model) : null
+        const ticket = host.engine.pinModel(args.ticket_id, model)
+        const moved = await host.sessions.applyRoute(ticket)
+        return { ...routed(host, { reason: model ? `Pinned ${routeText(model)} for this ticket` : 'Cleared the pin; the ticket follows the shared executor model',
+          ticketId: ticket.id }),
+          model: ticket.model ?? null, session_moved: moved, ...(moved ? {} : { applies: 'at the next launch of the ticket\'s worker' }) }
       },
     }),
     tool({
@@ -306,11 +372,21 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         revision: z.number().int().nonnegative().describe('The block\'s revision; pause ignores it.'),
       }).strict()
         .refine(args => (args.block === 'source') === (args.source !== undefined), 'source names the Source instance, with block source only'),
+      // The boundary takes any value, so a scalar the model quoted is unquoted into the type its block declares instead of
+      // refusing the whole save; the block's own schema still judges everything else.
+      accept: z.object({
+        block: z.enum(['policy', 'eval', 'executor', 'pause', 'source']),
+        source: z.string().min(1).optional(),
+        value: z.unknown(),
+        revision: z.number().int().nonnegative(),
+      }).strict()
+        .refine(args => (args.block === 'source') === (args.source !== undefined), 'source names the Source instance, with block source only'),
       execute: async args => {
-        if (args.block === 'pause') return host.settings.pause(z.object({ paused: z.boolean() }).parse(args.value).paused, 'tool')
+        const value = BLOCK_VALUE[args.block].parse(unquote(args.value, BLOCK_JSON[args.block]))
+        if (args.block === 'pause') return host.settings.pause((value as { paused: boolean }).paused, 'tool')
         // Strip context_delivery since the main Session initiated the save itself.
         const { context_delivery: _delivery, ...saved } = await host.settings.save(args.block === 'source' ? `source:${args.source!}` : args.block,
-          args.value, args.revision, 'tool')
+          value, args.revision, 'tool')
         return saved
       },
     }),

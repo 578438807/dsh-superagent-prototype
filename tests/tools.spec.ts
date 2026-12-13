@@ -307,16 +307,24 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id', as
   expect(await save({ block: 'pause', value: { paused: true }, revision: 0 })).toEqual({ paused: true })
 })
 
-it('declares the block value types the model must send, and refuses a value that quotes them', async () => {
+it('declares the block value types the model must send, and unquotes a value that quotes them', async () => {
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', args)
   const registered = h.tools.get(h.runtime.masterId)!.get('orchestrator_settings_save')! as unknown as
     { parameters: { properties: { value: { anyOf: { properties: Record<string, { type?: string }> }[] } } } }
   const branches = registered.parameters.properties.value.anyOf
   expect(branches.at(-1)!.properties).toMatchObject({ maxWorkers: { type: 'integer' }, stallMinutes: { type: 'integer' }, blockedCommands: { type: 'array' } })
   expect(branches.find(branch => 'timeoutSeconds' in branch.properties)!.properties.timeoutSeconds).toMatchObject({ type: 'integer' })
+  // What the main Session really sent: quoted numbers and an empty string where the schema declares integer and array.
   const executor = h.runtime.store.settings().executor, revision = h.runtime.store.blockRevision('executor')
-  await expect(save({ block: 'executor', value: { ...executor, maxWorkers: '10', blockedCommands: '' }, revision })).rejects.toThrow(/expected (number|array)/)
-  expect(await save({ block: 'executor', value: { ...executor, maxWorkers: 10 }, revision })).toMatchObject({ saved: true })
+  expect(await save({ block: 'executor', value: { ...executor, maxWorkers: '10', stallMinutes: '1e1', blockedCommands: '' }, revision })).toMatchObject({ saved: true })
+  expect(h.runtime.store.settings().executor).toMatchObject({ maxWorkers: 10, stallMinutes: 10, blockedCommands: [] })
+  expect(await save({ block: 'pause', value: { paused: 'true' }, revision: 0 })).toEqual({ paused: true })
+  expect(await save({ block: 'pause', value: { paused: false }, revision: 0 })).toEqual({ paused: false })
+  // A string that is not the declared type is still refused by the block's own schema, and nothing of the save is kept.
+  await expect(save({ block: 'executor', value: { ...executor, maxWorkers: 'ten' }, revision: h.runtime.store.blockRevision('executor') }))
+    .rejects.toThrow(/expected number/)
+  expect(h.runtime.store.settings().executor.maxWorkers).toBe(10)
+  expect(await save({ block: 'executor', value: { ...executor, maxWorkers: 10 }, revision: h.runtime.store.blockRevision('executor') })).toMatchObject({ saved: true })
   expect(h.runtime.store.settings().executor.maxWorkers).toBe(10)
 })
 

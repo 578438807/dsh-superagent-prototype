@@ -97,3 +97,31 @@ it('moves an existing worker Session onto a changed executor model at its next l
   await h.runtime.idle()
   expect(held()).toMatchObject({ provider: 'raccoon', model: 'sn-deepseek-v4-1-flash-1017' })
 })
+
+it('pins, changes and clears the route of an open ticket through orchestrator_ticket_model, and shows it on its card', async () => {
+  h = await startRuntime()
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修回归'), ['修好回归'])
+  const ticketId = ticket.id
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_ticket_model', { ticket_id: ticketId, model: KIMI }))
+    .toMatchObject({ model: KIMI, session_moved: true })
+  expect(h.runtime.store.tickets.get(ticketId)!.model).toEqual(KIMI)
+  // The route the ticket requires shows on its card before its worker has reported one.
+  const card = await h.runTool(h.runtime.masterId, 'orchestrator_read', { resource: `ticket/${ticketId}` }) as Record<string, unknown>
+  expect(card).toMatchObject({ model: KIMI })
+  // A route the host cannot resolve is refused, and the ticket keeps the route it had.
+  vi.mocked(h.ctx.llm.resolveCallConfig).mockRejectedValueOnce(new Error('no such model'))
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_ticket_model', { ticket_id: ticketId, model: FLASH }))
+    .rejects.toThrow(/model is not available: no such model/)
+  expect(h.runtime.store.tickets.get(ticketId)!.model).toEqual(KIMI)
+  // It changes and clears; its loaded worker Session moves with it.
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_ticket_model', { ticket_id: ticketId, model: FLASH }))
+    .toMatchObject({ model: FLASH, session_moved: true })
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_ticket_model', { ticket_id: ticketId, model: null }))
+    .toMatchObject({ model: null, session_moved: true })
+  expect(h.runtime.store.tickets.get(ticketId)!.model).toBeUndefined()
+  // A ticket that has ended takes no new route.
+  const ended = h.runtime.store.tickets.get(ticketId)!
+  ended.ended = { at: new Date().toISOString(), by: 'human', outcome: 'stopped' }
+  h.runtime.store.tickets.save(ended)
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_ticket_model', { ticket_id: ticketId, model: KIMI })).rejects.toThrow('Ticket has ended')
+})
