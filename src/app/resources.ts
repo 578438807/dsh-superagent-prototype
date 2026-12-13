@@ -1,5 +1,5 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger, type WorkerStall } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { readGithub } from '../sources/github-read.ts'
@@ -112,8 +112,27 @@ async function sourcePage(read: Read, source: string, fetch: () => Promise<unkno
 const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
-async function transcript(host: ResourceHost, ticketId: string) {
-  return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
+/** Session history as the hosts this plugin runs on expose it: DSH 0.2.2 replaced `inspect` with the `events` history page. */
+interface HistoryReader {
+  events?(request: { address: { kind: 'session'; sessionId: SessionId }; maxMessages: number }, signal: AbortSignal):
+    Promise<{ records: { event: SessionEvent }[]; hasMore?: boolean }>
+  inspect?(sessionId: SessionId, signal?: AbortSignal): Promise<{ events: readonly SessionEvent[] }>
+}
+async function transcript(host: ResourceHost, ticketId: string, signal?: AbortSignal) {
+  const controller = host.context.sessionController as unknown as HistoryReader
+  const sessionId = workerSessionId(ticketId) as SessionId
+  if (typeof controller.events === 'function') {
+    // One unbounded page: the host cuts a page only when it reaches the message budget, so the whole log arrives at once.
+    // ponytail: a host that capped maxMessages would drop the oldest messages, so say so instead of returning a short
+    // history; page backwards then, with beforeSeq set to the oldest record's event.seq.
+    // The host aborts through `signal.throwIfAborted()`, so it gets a real AbortSignal and never a tool context object.
+    const page = await controller.events({ address: { kind: 'session', sessionId }, maxMessages: Number.MAX_SAFE_INTEGER },
+      signal instanceof AbortSignal ? signal : new AbortController().signal)
+    if (page.hasMore) throw new Error('The host truncated this Session history; read it by pages instead')
+    return page.records.map(record => record.event)
+  }
+  if (typeof controller.inspect !== 'function') throw new Error('This host cannot read a Session history')
+  return [...(await controller.inspect(sessionId, signal)).events]
 }
 
 const ROUTES: readonly Route[] = [
@@ -270,7 +289,7 @@ const ROUTES: readonly Route[] = [
       if (message === undefined) throw new Error('Unknown ticket input')
       body = message
     } else if (section === 'message' && part && /^\d+$/.test(part)) {
-      const event = (await transcript(host, id))[Number(part)]
+      const event = (await transcript(host, id, signal))[Number(part)]
       const entry = event && transcriptEntry(event)
       if (!entry) throw new Error('Unknown transcript entry')
       body = JSON.stringify(entry)
@@ -282,7 +301,7 @@ const ROUTES: readonly Route[] = [
     else if (section === 'assignment') body = ticket.execution?.assignment ?? ''
     else if (section === 'result') body = latestReport(ticket)?.summary ?? ''
     else if (section === 'transcript') {
-      body = (await transcript(host, id)).flatMap((event, index) => {
+      body = (await transcript(host, id, signal)).flatMap((event, index) => {
         const entry = transcriptEntry(event)
         const said = entry?.message.content.map(block => block.type === 'text' ? block.text : `[${block.type}]`).join(' ') ?? ''
         return entry ? [{ type: entry.type, preview: preview(said).slice(0, 80), chars: JSON.stringify(entry).length,
