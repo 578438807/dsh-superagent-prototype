@@ -4,7 +4,7 @@ import { UserError } from './errors.ts'
 import { latestAssignment, latestReport, liveTicket, needSuccessor, readUntil, reportEnded, runningAssignment, settled, threadKey, uncoveredDone,
   waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
-  Trigger, TriggerDisposition } from './model.ts'
+  Trigger, TriggerDisposition, WorkerRoute } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -77,6 +77,19 @@ export class Tickets extends EnginePart {
     if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
     this.options.executor.start(this.require(id), assignment)
     this.emit('ticket.created', { ticketId: id, decisionId, strength: mandate.strength })
+  }
+  /**
+   * Pin `model` as the worker route of an open ticket, or clear the pin with `null` so the ticket follows the shared executor
+   * model again. The route a worker Session holds moves at its next step or its next launch, never inside a step that started.
+   * @throws UserError when the ticket is unknown or has ended.
+   */
+  pinModel(ticketId: string, model: WorkerRoute | null): Ticket {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    if (model) { ticket.model = { ...model } } else { delete ticket.model }
+    ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
+    return ticket
   }
   /**
    * Subscribes an open ticket to `thread` and records it in `ticket.follows` (`own` when opened by the ticket).

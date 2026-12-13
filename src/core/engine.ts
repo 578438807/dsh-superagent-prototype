@@ -1,7 +1,7 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger, WorkerRoute } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -125,6 +125,12 @@ export class Engine {
    * @throws UserError when the ticket is unknown.
    */
   requestStatus(ticketId: string): boolean { return this.repo.atomic(() => this.tickets.requestStatus(ticketId)) }
+  /**
+   * Pin or clear the worker route of an open ticket, on an explicit human request for a model only that ticket runs on
+   * (see `Tickets.pinModel`).
+   * @throws UserError when the ticket is unknown or has ended.
+   */
+  pinModel(ticketId: string, model: WorkerRoute | null): Ticket { return this.repo.atomic(() => this.tickets.pinModel(ticketId, model)) }
   stallNudge(ticketId: string): boolean { return this.repo.atomic(() => this.tickets.stallNudge(ticketId)) }
   /**
    * Start the next Assignment of a ticket whose done list still lacks `items`, or hand a running worker that instruction; a
@@ -278,7 +284,7 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed' | 'stopTicket'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'pinModel'>
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'retireTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */
