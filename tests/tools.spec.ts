@@ -398,6 +398,27 @@ it('reads a ticket with the ids it is tied to, its reports by assignment, and it
   expect(transcript.preview.length).toBeLessThanOrEqual(80)
 })
 
+it('reads a worker transcript through the events history page a current host exposes, through inspect on an older one, and says so on neither', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const event = { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'I fixed the margin.' }] } } }
+  const controller = h.controller as unknown as { events?: ReturnType<typeof vi.fn>; inspect?: ReturnType<typeof vi.fn> }
+  const transcript = async () => JSON.parse((await read(`ticket/${ticket.id}/transcript`) as { text: string }).text) as { preview: string; read: string }
+  controller.events = vi.fn(async () => ({ cursor: 0, records: [{ type: 'event', event }], hasMore: false }))
+  expect(await transcript()).toMatchObject({ preview: expect.stringMatching(/^I fixed the margin\./), read: `ticket/${ticket.id}/message/0` })
+  expect(controller.events).toHaveBeenCalledWith({ address: { kind: 'session', sessionId: workerSessionId(ticket.id) }, maxMessages: Number.MAX_SAFE_INTEGER },
+    expect.any(AbortSignal))
+  expect(await read(`ticket/${ticket.id}/message/0`)).toMatchObject({ text: expect.stringContaining('I fixed the margin.') })
+  // A host that cut the page would hide the oldest messages, so the read fails instead of answering with a short history.
+  controller.events = vi.fn(async () => ({ cursor: 0, records: [{ type: 'event', event }], hasMore: true }))
+  await expect(read(`ticket/${ticket.id}/transcript`)).rejects.toThrow('truncated')
+  // An older host has no events page and still answers through inspect.
+  delete controller.events
+  controller.inspect = vi.fn(async () => ({ events: [event] }))
+  expect(await transcript()).toMatchObject({ preview: expect.stringMatching(/^I fixed the margin\./), read: `ticket/${ticket.id}/message/0` })
+  delete controller.inspect
+  await expect(read(`ticket/${ticket.id}/transcript`)).rejects.toThrow('cannot read a Session history')
+})
+
 it('reads a trigger once with the message it replies to and the messages around it on its thread, without the CI runs', async () => {
   const at = (minute: number) => `2026-10-06T00:0${minute}:00.000Z`
   const message = (id: string, minute: number, overrides: Record<string, unknown> = {}) => ({ ...feishu(id, `message ${id}`, { root_id: 'om_root', ...overrides }), at: at(minute) })
