@@ -1,5 +1,6 @@
 /** Proactive candidate assessment for the main Session: relays candidate cards, serves bounded context reads, and records outcomes. */
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import { z } from 'zod'
 import { reasonText, threadKey, type Assessor, type AssessmentOutcome, type Candidate, type EngineForMainSession,
   type Trigger } from '../core/index.ts'
@@ -272,7 +273,8 @@ export class MasterAssessor implements Assessor {
         body = JSON.stringify({ images: references, next_read: next, ...result.body })
       }
       else if (read.resource === 'tools') body = JSON.stringify({ capabilities: CAPABILITY_TOOLS,
-        tools: agent.ctx.tools.getAll().map(tool => ({ name: tool.name, description: tool.description })),
+        // Catalog the preset before the router's own mask. This lets it request worker tools without gaining them.
+        tools: agent.ctx.tools.getAll(scopeParentOf(agent)).map(({ name, description }) => ({ name, description })),
         note: 'Declare only what the request needs. The worker receives it only if the profile actually has the tool.' })
       else {
         body = await readRepositoryPath(commands, read.path!, read.resource === 'directory' ? 'directory' : 'file')

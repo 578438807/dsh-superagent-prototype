@@ -32,8 +32,7 @@ class World {
   fires: Fire[] = []
   alarms: { at: string; state: string; code?: string }[] = []
   reports: { at: string; detail?: string }[] = []
-  calls = 0
-  fails = 0
+  dataAttempts: number[] = []
   counter = 0
   tickets_ = 0
   seeded = false
@@ -57,8 +56,11 @@ class World {
       },
       threads: { get: () => undefined, describe: () => {}, subscribed: () => [] },
       receive: async (trigger: { id: string; threads: { id: string }[]; meta?: Record<string, string> }) => {
-        this.calls += 1
-        if (this.options.failTimes !== undefined && this.fails < this.options.failTimes) { this.fails += 1; throw new Error('transport') }
+        // Fail only the plain slot under test, even when a loop fires in the same minute.
+        if (trigger.meta?.job === 'reach-data') {
+          this.dataAttempts.push(this.now.getTime())
+          if (this.dataAttempts.length <= (this.options.failTimes ?? 0)) throw new Error('transport')
+        }
         const thread = `${trigger.threads[0]!.id}`
         this.triggers.set(trigger.id, { at: this.now.toISOString(), meta: trigger.meta })
         this.fires.push({ id: trigger.id, job: String(trigger.meta?.job), at: this.now.toISOString(), slot: trigger.meta?.slot })
@@ -204,7 +206,8 @@ scenario('a transport failure retries with backoff and then delivers', async () 
     const config = await load()
     const world = new World(config, repo, { failTimes: 2 })
     await world.run(20)
-    expect(world.calls).toBeGreaterThanOrEqual(3)
+    const slot = Date.parse('2026-12-03T23:00:00+08:00')
+    expect(world.dataAttempts.map(at => (at - slot) / 60_000)).toEqual([0, 1, 3])
     expect(firesOf(world, 'reach-data')).toHaveLength(1)
     expect(codesOf(world).filter(code => code === 'fireFailed').length).toBe(2)
   } finally { await rm(repo, { recursive: true, force: true }) }

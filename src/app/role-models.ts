@@ -84,16 +84,14 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
 }
 
 /**
- * The route a Session is really running on: the last `model/selection` it took, else the route its request header records,
- * and `undefined` when neither is readable. The host records this on the ticket (`ranOn`), so a model requirement is
- * evidence read from the Session rather than a claim in a report.
+ * The latest request header identifies the step that produced this report. A selection can already be pending for the
+ * next step. Only before the first header do we have to fall back to the recorded seed.
  */
 export function runningRoute(agent: Agent | undefined): WorkerRoute | undefined {
   if (!agent) return undefined
   try {
-    const events = agent.session.snapshotEvents() as readonly { type: string; data: unknown }[]
-    const selection = events.filter(event => event.type === 'model/selection').at(-1)?.data as ModelSelection | undefined
-    const route = selection ?? agent.session.requestHeader()?.config
+    const route = agent.session.requestHeader()?.config
+      ?? agent.session.snapshotEvents().findLast(event => event.type === 'model/selection')?.data
     if (!route) return undefined
     const effort = route.reasoningEffort
     return { provider: route.provider, model: route.model, ...(effort ? { reasoningEffort: String(effort) } : {}) }

@@ -318,13 +318,8 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute, tool.accept)
     if (master) {
-      // Keep only the tools this DSH registers: a profile without `bash` (Windows, pwsh only) would otherwise make restrict throw.
-      // The main Session also keeps the context-management tools a context plugin registers globally (see CONTEXT_TOOLS):
-      // without them billion-context sees no compress surface and suppresses every nudge, so the session grows past the
-      // window and never folds. Tools registered below are added after this restrict, so only the plugin-provided names that
-      // exist need listing here.
-      binding.disposers.push(this.restrictTools(agent, () => ['bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', ...CONTEXT_TOOLS]
-        .filter(name => agent.ctx.tools.get(name)), true),
+      // Web registers reads and job controls on the preset. Context tools may also come from the global layer.
+      binding.disposers.push(this.restrictTools(agent, () => ['bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', ...CONTEXT_TOOLS], true),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
@@ -368,7 +363,9 @@ export class Sessions {
     // Undefined, not empty: the first apply must register even an empty `allow`, which restricts every tool away.
     let names: string[] | undefined, dispose = () => {}
     const apply = () => {
-      const before = names, next = [...allow(), ...this.pluginTools(agent, router)]
+      const parent = scopeParentOf(agent)
+      const inherited = allow().filter(name => name !== 'run_code' && agent.ctx.tools.get(name, parent))
+      const before = names, next = [...new Set([...inherited, ...this.pluginTools(agent, router)])]
       if (before !== undefined && next.length === before.length && next.every((name, at) => name === before[at])) return
       // Recorded before restricting: registering a restriction announces the change that calls this again.
       names = next
@@ -395,14 +392,8 @@ export class Sessions {
    */
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
-    const parent = scopeParentOf(agent)
-    // The baseline work tools, plus the ones the ticket declared: a declared capability (see `capabilities.ts`) or tool name adds
-    // exactly those tools, and only when the profile has them; an undeclared ticket keeps the baseline alone. Read the ticket on
-    // every change, so a declaration amended on a live ticket reaches its worker without a restart.
-    return [this.restrictTools(agent, () => {
-      const allow = [...WORK_TOOLS, ...declaredTools(store.tickets.get(ticketId)?.tools)]
-      return allow.filter((name, at) => allow.indexOf(name) === at).filter(name => agent.ctx.tools.get(name, parent))
-    }), agent.ctx.tools.guard(() => {
+    // Re-read declarations on every change so a newly granted capability reaches the live Session.
+    return [this.restrictTools(agent, () => [...WORK_TOOLS, ...declaredTools(store.tickets.get(ticketId)?.tools)]), agent.ctx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
     })]

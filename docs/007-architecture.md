@@ -420,6 +420,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/schedule.spec.ts` | Run windows: day and time membership, and `minutesUntilClosed` |
 | `tests/cron.spec.ts` | The Cron Source: fires, loop rounds inside a window, round gating and backoff, and the health it reports |
+| `tests/cron-dry-run.spec.ts` | Replays a supplied schedule offline with simulated time and workers |
+| `tests/four-questions-gate.spec.ts` | Validates the four questions and tool search ledger at handoff |
 | `tests/local-mode.spec.ts` | A local-only deployment: setup resolving without a GitHub repository, and the sources it can start |
 | `tests/local-model.spec.ts` | `routeOf`: the worker model a local task pins, and the lines that do not declare one |
 | `tests/acceptance.spec.ts` | Hard acceptance checks: `file:`, `json:` and `date:` expressions, their failures, and rules without checks |
