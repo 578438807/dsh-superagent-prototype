@@ -83,10 +83,12 @@ it('moves an existing worker Session onto a changed executor model at its next l
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归'), ['修好回归'])
   // A Session that already ran: it holds the route it took, which is what a real one keeps across a launch.
   const events: { type: string; data: unknown }[] = [{ type: 'model/selection', data: KIMI }]
-  const agent = h.agents.get(sessionId) as unknown as { session: Record<string, unknown> }
-  agent.session = { id: sessionId, snapshotEvents: () => events,
+  const agent = h.agents.get(sessionId) as unknown as { session: Record<string, unknown>; model: Record<string, unknown> }
+  agent.session = { id: sessionId, snapshotEvents: () => [...events],
     requestHeader: () => ({ config: events.filter(event => event.type === 'model/selection').at(-1)!.data }),
     append: (type: string, data: unknown) => { events.push({ type, data }) } }
+  agent.model = { current: () => events.filter(event => event.type === 'model/selection').at(-1)?.data,
+    select: (selection: unknown) => { events.push({ type: 'model/selection', data: selection }) } }
   const held = () => events.filter(event => event.type === 'model/selection').at(-1)!.data as { provider: string; model: string }
   expect(held()).toMatchObject({ model: 'raccoon/sn-kimi-k3-1-pro' })
   // The ticket stops on a question, so a person can retry it: that retry launches the same worker Session again.

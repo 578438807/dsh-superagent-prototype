@@ -49,7 +49,7 @@ function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.fr
   const outbox = { send: () => {}, status: () => undefined, withdraw: () => {} }
   engine = new Engine({ repo, policy: () => policy, scope, assessor, executor, outbox })
   const tools: Record<string, (args: unknown, signal: AbortSignal) => Promise<unknown>> = {}
-  const agent = { ctx: { tools: { schemas: () => [
+  const agent = { ctx: { tools: { getAll: () => [
     { name: 'read', description: 'Read a file' }, { name: 'browser', description: 'Drive the browser' },
     { name: 'mcp__research__lookup', description: 'Look up research evidence' },
   ] } } } as unknown as Agent

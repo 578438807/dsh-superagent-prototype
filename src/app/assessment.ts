@@ -272,7 +272,7 @@ export class MasterAssessor implements Assessor {
         body = JSON.stringify({ images: references, next_read: next, ...result.body })
       }
       else if (read.resource === 'tools') body = JSON.stringify({ capabilities: CAPABILITY_TOOLS,
-        tools: agent.ctx.tools.schemas().map(schema => ({ name: schema.name, description: schema.description })),
+        tools: agent.ctx.tools.getAll().map(tool => ({ name: tool.name, description: tool.description })),
         note: 'Declare only what the request needs. The worker receives it only if the profile actually has the tool.' })
       else {
         body = await readRepositoryPath(commands, read.path!, read.resource === 'directory' ? 'directory' : 'file')
