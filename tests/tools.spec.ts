@@ -1,5 +1,11 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolsService from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { runningAssignment, UserError } from '../src/core/index.ts'
@@ -16,6 +22,51 @@ afterEach(async () => { await h.stop() })
 const words = (count: number) => Array.from({ length: count }, () => 'word').join(' ')
 const read = (resource: string, page: { offset?: number; limit?: number } = {}) =>
   h.runTool(h.runtime.masterId, 'orchestrator_read', { resource, ...page })
+
+it('keeps preset reads and exact step declarations across a tool refresh without granting the router worker tools', async () => {
+  const { ctx, runtime } = h
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归'))
+  ctx.reflect.provide('sessionProjections', { register: async () => ({}) })
+  ctx.reflect.provide('skills', { register: () => () => {} })
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolsService)
+  ctx.tools.setRoot(new NativeToolRegistry())
+  const loop = await ctx.inject(['tools', 'systemPrompt'], () => {})
+  const preset = {}, scope = createScope(loop.ctx, preset)
+  const tool = (name: string) => ({ name, description: name, parameters: {}, execute: async () => ({}),
+    output: { schema: { type: 'object' as const }, render: () => [] } })
+  scope.ctx.tools.register(tool('read'))
+  scope.ctx.tools.register(tool('write'))
+  ctx.tools.register(tool('schedule_create'))
+  const attach = async (id: string) => {
+    const agent = { ...h.agents.get(id) } as unknown as Agent
+    Object.assign(agent, { ctx: createScope(loop.ctx, agent, { parent: preset }).ctx })
+    await agentEvents(ctx, agent).serial('agent/created', { source: 'resume' })
+    return agent
+  }
+  const router = await attach(runtime.masterId), worker = await attach(sessionId)
+  const step = ToolStep.capture(ctx.tools, worker)
+  expect(ctx.tools.get('orchestrator_report', worker)).toBeDefined()
+  expect(step.declares(ctx.tools.get('orchestrator_report', worker)!)).toBe(true)
+  expect(ctx.tools.get('read', router)).toBeDefined()
+  expect(ctx.tools.get('write', router)).toBeUndefined()
+  expect(ctx.tools.get('write', worker)).toBeDefined()
+  ctx.tools.register(tool('mcp__demo__lookup'))
+  const addition = ctx.tools.get('mcp__demo__lookup', worker)!
+  expect(addition).toBeDefined()
+  expect(step.declares(addition)).toBe(false)
+  expect(ToolStep.capture(ctx.tools, worker).declares(addition)).toBe(true)
+  expect(step.declares(ctx.tools.get('read', worker)!)).toBe(true)
+  expect(ctx.tools.get('mcp__demo__lookup', router)).toBeUndefined()
+  expect(ctx.tools.get('schedule_create', worker)).toBeUndefined()
+  const call = async (toolStep: ToolStep) => (await ctx.tools.execute({ agent: worker, toolStep, signal: new AbortController().signal,
+    calls: [{ type: 'tool-call', id: ToolCallId('lookup'), name: addition.name, arguments: '{}' }] })).results[0]!.result
+  expect((await call(step)).isError).toBe(true)
+  const next = ToolStep.capture(ctx.tools, worker)
+  expect((await call(next)).isError).toBe(false)
+  runtime.engine.stopTicket(ticket.id)
+  expect((await call(next)).error?.message).toContain('Ticket ended')
+})
 
 it('reads the lists, a ticket, a decision, the settings, the prompts and the models as resources', async () => {
   const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
@@ -54,10 +105,14 @@ it('reads the lists, a ticket, a decision, the settings, the prompts and the mod
   await expect(read('settings/source:retired')).rejects.toThrow('Unknown settings block')
   const skills = { built_in: ['dsh-superagent-feishu', 'dsh-superagent-github'], team: [] }
   expect(await read('prompts')).toMatchObject({ revision: 0, read: 'prompts/0', skills, items: [expect.objectContaining({ revision: 0 })], next_offset: null })
-  const models = [{ id: 'm1', name: 'One' }, { id: 'm2', name: 'Two' }]
-  const catalog = { default: { provider: 'p', model: 'm1' }, groups: [{ id: 'p', name: 'Provider', models }], failures: [] }
-  Object.assign(h.modelController, { catalog: vi.fn(async () => catalog) })
-  expect(await read('models')).toMatchObject({ providers: [{ id: 'p', count: 2, read: 'models/p' }], roles: expect.any(Object) })
+  const models = [{ id: 'm1', name: 'One', reasoning: { efforts: [{ id: 'max', name: 'Maximum' }] } }, { id: 'm2', name: 'Two' }]
+  const failures = [{ id: 'q', name: 'Offline', message: 'Timed out' }]
+  const catalog = { default: { provider: 'p', model: 'm1' }, routableProviders: ['p'], groups: [{ id: 'p', name: 'Provider', models }], failures }
+  h.modelController.catalog.mockResolvedValue(catalog)
+  expect(await read('models')).toMatchObject({ default: catalog.default, failures, providers: [{ id: 'p', count: 2, read: 'models/p' }], roles: expect.any(Object) })
+  expect(await h.api('GET', 'models')).toEqual({ status: 200, body: catalog })
+  h.modelController.catalog.mockRejectedValueOnce(new Error('Catalog unavailable'))
+  expect(await h.api('GET', 'models')).toEqual({ status: 500, body: { error: 'Catalog unavailable' } })
   expect(await read('models/p', { limit: 1 })).toEqual({ items: [models[0]], next_offset: 1 })
   await expect(read('ticket')).rejects.toThrow('Unknown context resource')
   // A list page holds at most 50 items, the prompt history too.
@@ -416,6 +471,25 @@ it('reads a worker transcript through the events history page a current host exp
   expect(controller.events).toHaveBeenCalledWith({ address: { kind: 'session', sessionId: workerSessionId(ticket.id) }, maxMessages: Number.MAX_SAFE_INTEGER },
     expect.any(AbortSignal))
   expect(await read(`ticket/${ticket.id}/message/0`)).toMatchObject({ text: expect.stringContaining('I fixed the margin.') })
+  controller.events.mockResolvedValueOnce({ records: [], hasMore: false })
+  expect(await read(`ticket/${ticket.id}/transcript`)).toMatchObject({ text: '' })
+  const records = Array.from({ length: 65 }, (_, seq) => ({ type: 'event', event: { ...event, seq,
+    data: { message: { role: 'assistant', content: [{ type: 'text', text: `entry-${seq}` }] } } } }))
+  controller.events.mockResolvedValue({ records, hasMore: false })
+  const path = `ticket/${ticket.id}/transcript`
+  let entries = '', offset: number | null = 0
+  while (offset !== null) {
+    const page = await read(path, { offset }) as { text: string; next_offset: number | null }
+    entries += page.text
+    if (page.next_offset !== null) expect(page.next_offset).toBeGreaterThan(offset)
+    offset = page.next_offset
+  }
+  expect(entries.split('\n').map(line => JSON.parse(line).preview)).toEqual(Array.from({ length: 65 }, (_, i) => `entry-${64 - i}`))
+  expect(await read(`ticket/${ticket.id}/message/0`)).toMatchObject({ text: expect.stringContaining('entry-0') })
+  expect(await read(`ticket/${ticket.id}/message/64`)).toMatchObject({ text: expect.stringContaining('entry-64') })
+  controller.events.mockRejectedValueOnce(new DOMException('Read cancelled', 'AbortError'))
+  await expect(read(`ticket/${ticket.id}/transcript`)).rejects.toThrow('Read cancelled')
+  expect(controller.inspect).not.toHaveBeenCalled()
   // A host that cut the page would hide the oldest messages, so the read fails instead of answering with a short history.
   controller.events = vi.fn(async () => ({ cursor: 0, records: [{ type: 'event', event }], hasMore: true }))
   await expect(read(`ticket/${ticket.id}/transcript`)).rejects.toThrow('truncated')

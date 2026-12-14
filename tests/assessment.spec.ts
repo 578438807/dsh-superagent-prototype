@@ -1,6 +1,7 @@
 /** Main-session assessor per-eval state and context loading. */
 import { expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { AssessmentSchema, EvalReadSchema, MasterAssessor, type AssessorHost } from '../src/app/assessment.ts'
 import { mainAdmissionPolicy } from '../src/app/context.ts'
 import { Engine, MemoryRepositories, type Executor, type Policy, type Trigger } from '../src/core/index.ts'
@@ -49,10 +50,12 @@ function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.fr
   const outbox = { send: () => {}, status: () => undefined, withdraw: () => {} }
   engine = new Engine({ repo, policy: () => policy, scope, assessor, executor, outbox })
   const tools: Record<string, (args: unknown, signal: AbortSignal) => Promise<unknown>> = {}
-  const agent = { ctx: { tools: { getAll: () => [
-    { name: 'read', description: 'Read a file' }, { name: 'browser', description: 'Drive the browser' },
-    { name: 'mcp__research__lookup', description: 'Look up research evidence' },
+  const preset = {}
+  const agent = { ctx: { tools: { getAll: (scope?: object) => [
+    ...(scope === preset ? [{ name: 'read', description: 'Read a file', parameters: {} }] : []),
+    { name: 'browser', description: 'Drive the browser' }, { name: 'mcp__research__lookup', description: 'Look up research evidence' },
   ] } } } as unknown as Agent
+  bindScopeParent(agent, preset)
   tools.orchestrator_eval_read = (args, signal) => assessor.read(agent, EvalReadSchema.parse(args), signal)
   tools.orchestrator_eval_decide = (args, signal) => {
     const { trigger_id, ...result } = args as { trigger_id: string }
@@ -144,6 +147,7 @@ it('serves the professional tool catalog only during its assessment, and a decla
     signal) as { text: string }).text) as { capabilities: Record<string, string[]>; tools: { name: string; description: string }[] }
   expect(catalog).toMatchObject({ capabilities: expect.objectContaining({ 'browser-skill': expect.any(Array) }) })
   expect(catalog.tools.map(tool => tool.name)).toEqual(['read', 'browser', 'mcp__research__lookup'])
+  expect(catalog.tools[0]).toEqual({ name: 'read', description: 'Read a file' })
   const direction = { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'The request asks for browser work.' }
   const enabled = SettingsSchema.parse({}).policy.rules.filter(rule => rule.enabled)
   await s.tools.orchestrator_eval_decide!({ trigger_id: 'issue-1', decision: 'accept', rule_assessments:

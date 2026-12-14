@@ -262,8 +262,7 @@ export async function startRuntime(seed?: (store: Store) => void, directory = mk
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
-  // The model directory the settings controller serves; a test that reads models replaces its `catalog`.
-  const modelController = { catalog: vi.fn(async () => ({ default: undefined, groups: [], failures: [] })) }
+  const modelController = { catalog: vi.fn<Context['modelController']['catalog']>() }
   const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller, modelController,
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }), archivedSessionIds: [] as string[], unarchiveSession: async () => {} }, permissionPresets: { set: () => {} }, subprocess, webServer,
     jobs: jobs.service, subagents: subagents.service }

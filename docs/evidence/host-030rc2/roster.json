@@ -1,0 +1,12 @@
+{
+  "repo": "",
+  "jobs": [
+    {"job":"reach-data","cron":"0 23 * * *","products":"outputs/data.json"},
+    {"job":"caliber","cron":"10 23 * * *","loop":true,"window":{"start":"23:00","cutoff":"00:30","hardStop":"01:00"},"products":"outputs/a.json"},
+    {"job":"reach-outer","cron":"15 23 * * *","loop":true,"window":{"start":"23:00","cutoff":"00:30","hardStop":"01:00"},"products":"outputs/b.json"},
+    {"job":"learn","cron":"20 23 * * *","loop":true,"onlyTradingDays":false,"window":{"start":"23:00","cutoff":"00:30","hardStop":"01:00"},"products":"outputs/c.json"},
+    {"job":"strategy","cron":"25 23 * * *","loop":true,"window":{"start":"23:00","cutoff":"00:30","hardStop":"01:00"},"products":"outputs/d.json"},
+    {"job":"review","cron":"30 23 * * *","loop":true,"window":{"start":"23:00","cutoff":"00:30","hardStop":"01:00"},"products":"outputs/e.json"},
+    {"job":"ui","cron":"10 7 * * *","products":"outputs/ui.json"}
+  ]
+}

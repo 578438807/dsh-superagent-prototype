@@ -414,6 +414,7 @@ describe('github source', () => {
     // A ticket that follows a PR moves to another only by its Executor's report.
     await observePull(h, agentsPull(10))
     expect(pullOf(h.store.tickets.get('t1')!)).toBe(9)
+    h.engine.report('t1', { state: 'ready', summary: 'Title checked' })
     expect(await observePull(h, endedPull(9, '2026-09-02T00:00:00Z'))).toBe(true)
     expect(h.store.tickets.get('t1')).toMatchObject({ ended: { by: 'executor', outcome: 'merged', at: '2026-09-02T00:00:00.000Z' } })
     expect(h.store.threads.get('github:9')?.subscriptions).toEqual(['t1'])
@@ -438,6 +439,7 @@ describe('github source', () => {
     h.store.tickets.save({ id: 't3', title: 'three', decisionId: 'd3', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'feishu', id: MEMBER }, scope: '' }, channels: [], assignments: [{ id: 'a1', state: 'running', createdAt: '2026-09-01T00:00:00Z' }], inputs: [], undelivered: [], execution: execution('fix-3'), origin: { triggerId: 'x', triggerIds: [] }, createdAt: '2026-09-01T00:00:00Z', updatedAt: '2026-09-01T00:00:00Z' })
     expect(claimPull(h, 't3', agentsPull(21, 'agent/fix-3'))).toBeUndefined()
     expect(claimPull(h, 't3', agentsPull(22, 'agent/fix-3'))).toBeUndefined()
+    h.engine.report('t3', { state: 'ready', summary: 'Both changes checked' })
     expect(await observePull(h, endedPull(22, '2026-09-02T00:00:00Z'))).toBe(true)
     expect(h.store.tickets.get('t3')).toMatchObject({ follows: [{ thread: 'github:21', own: true },
       { thread: 'github:22', own: true, closed: { at: '2026-09-02T00:00:00.000Z', outcome: 'merged' } }] })
@@ -463,6 +465,7 @@ describe('github source', () => {
     h.store.tickets.save({ id: 't4', title: 'four', decisionId: 'd4', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'github', id: 'alice' }, scope: '' }, channels: [githubChannel(30, 'https://github.com/acme/widgets/pull/30#issuecomment-1')], assignments: [{ id: 'a1', state: 'running', createdAt: '2026-09-01T00:00:00Z' }], inputs: [], undelivered: [], execution: execution('fix-4'), origin: { triggerId: 'x', triggerIds: [] }, createdAt: '2026-09-01T00:00:00Z', updatedAt: '2026-09-01T00:00:00Z' })
     h.store.threads.save({ key: 'github:30', ref: { source: 'github', id: '30' }, createdAt: '', subscriptions: ['t4'], correlated: [], pending: [], meta: { number: 30, isPr: true } })
     expect(claimPull(h, 't4', agentsPull(31, 'agent/fix-4'))).toBeUndefined()
+    h.engine.report('t4', { state: 'ready', summary: 'Change checked' })
     expect(await observePull(h, endedPull(31, '2026-09-02T00:00:00Z'))).toBe(true)
     expect(h.store.tickets.get('t4')).toMatchObject({ ended: { outcome: 'merged' } })
     h.store.close()
@@ -471,8 +474,11 @@ describe('github source', () => {
     const h = host()
     const request = feishuTrigger({ message_id: 'om_2', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user', content: '@bot fix the title', create_time: '1', mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_bot')!
     h.store.triggers.save(request)
-    h.store.tickets.save({ id: 't2', title: 'two', decisionId: 'd2', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'feishu', id: MEMBER }, scope: '' }, channels: [{ source: 'feishu', thread: 'feishu:oc_1', address: { chatId: 'oc_1', messageId: 'om_2' } }], assignments: [], inputs: [], undelivered: [], createdAt: '', updatedAt: '', ...pulled(12), origin: { triggerId: request.id, triggerIds: [request.id] } })
+    h.store.tickets.save({ id: 't2', title: 'two', decisionId: 'd2', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'feishu', id: MEMBER }, scope: '' }, channels: [{ source: 'feishu', thread: 'feishu:oc_1', address: { chatId: 'oc_1', messageId: 'om_2' } }], assignments: [{ id: 'a', state: 'running', createdAt: '2026-09-01T00:00:00Z' }], inputs: [], undelivered: [], createdAt: '', updatedAt: '', ...pulled(12), origin: { triggerId: request.id, triggerIds: [request.id] } })
     expect(await observePull(h, endedPull(12, '2026-09-02T00:00:00Z', false))).toBe(true)
+    expect(pullEndNotices(h.store.tickets.get('t2')!, request.text, 'acme/widgets')).toEqual([])
+    expect(h.store.tickets.get('t2')!.ended).toBeUndefined()
+    h.engine.report('t2', { state: 'ready', summary: 'Title checked' })
     expect(pullEndNotices(h.store.tickets.get('t2')!, request.text, 'acme/widgets'))
       .toEqual([expect.objectContaining({ text: '[PR #12](https://github.com/acme/widgets/pull/12) was closed without merging.' })])
     h.store.close()
@@ -547,7 +553,7 @@ describe('github source', () => {
   })
   it('reads each PR once per round and takes its end, auto-merge and CI from that read', async () => {
     const h = host()
-    h.store.tickets.save({ ...openTicket('t9'), ...pulled(9) })
+    h.store.tickets.save({ ...openTicket('t9'), ...pulled(9), coveredAt: '2026-09-08T00:00:00Z' })
     h.store.threads.save({ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', lastAt: new Date().toISOString(),
       subscriptions: ['t9'], correlated: [], pending: [], meta: { number: 9, isPr: true, title: 'Fix' } })
     const pr = { number: 9, title: 'Fix', state: 'open', auto_merge: { merge_method: 'merge' } as unknown,
@@ -945,7 +951,7 @@ describe('github source', () => {
     const source = commentTrigger({ id: 1, body: '@agent-bot fix', user: { login: 'alice' },
       html_url: 'https://github.com/acme/widgets/pull/30#issuecomment-1' }, { number: 30, isPr: true }, 'conversation', 'agent-bot')
     h.store.triggers.save(source)
-    h.store.tickets.save({ ...openTicket('t1'), execution: execution('fix-1'), origin: { triggerId: source.id, triggerIds: [source.id] } })
+    h.store.tickets.save({ ...openTicket('t1'), execution: execution('fix-1'), coveredAt: '2026-09-01T00:00:00Z', origin: { triggerId: source.id, triggerIds: [source.id] } })
     h.store.tickets.save({ ...openTicket('t2'), execution: execution('other-2'), ...pulled(41) })
     const agents = (number: number, ref: string, repo = 'acme/widgets'): Pull => ({ ...openPull(number), user: { login: 'agent-bot' },
       head: { sha: 'abc', ref, repo: { full_name: repo } } })

@@ -5,7 +5,7 @@ import { AgentModel, agentEvents, modelSelectionProjectionDefinition, type Agent
   type ModelSelectionProjectionState } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import { initializeRoleModel } from '../src/app/role-models.ts'
+import { initializeRoleModel, runningRoute } from '../src/app/role-models.ts'
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())); vi.restoreAllMocks() })
 type Event = Parameters<typeof modelSelectionProjectionDefinition.apply>[1]
@@ -50,6 +50,34 @@ it.each(['header', 'selection'])('preserves a resumed Session with existing %s',
   await initializeRoleModel(ctx, agent, { provider: 'worker', model: 'new' })
   expect(resolve).not.toHaveBeenCalled()
   expect(selections()).toEqual(kind === 'header' ? [] : [existing])
+})
+it('keeps an in-flight step on its route when a later selection changes the next one', async () => {
+  const { ctx, agent, model, record } = await fixture()
+  await initializeRoleModel(ctx, agent, { provider: 'worker', model: 'one', reasoningEffort: 'max' })
+  const step = model.current()!
+  await ctx.systemPrompt.assemble({ agent, scope: agent, modelSelection: step })
+  record(step)
+  model.select({ provider: 'manual', model: 'two' })
+  expect(runningRoute(agent)).toEqual({ provider: 'worker', model: 'one', reasoningEffort: 'max' })
+  expect(step).toEqual({ provider: 'worker', model: 'one', reasoningEffort: 'max' })
+  expect(model.current()).toEqual({ provider: 'manual', model: 'two' })
+})
+it('keeps the selected effort pending until a matching request consumes it', async () => {
+  const { ctx, agent, model, record } = await fixture()
+  await initializeRoleModel(ctx, agent, { provider: 'worker', model: 'one', reasoningEffort: 'max' })
+  record({ provider: 'worker', model: 'one', reasoningEffort: ReasoningEffortId('high') })
+  expect(model.current()?.reasoningEffort).toBe('max')
+  record(model.current()!)
+  expect(model.current()?.reasoningEffort).toBe('max')
+})
+it.each(['header', 'selection'])('resumes a pinned %s without adding a duplicate selection', async kind => {
+  const { ctx, agent, model, record, flush } = await fixture()
+  const pin = { provider: 'worker', model: 'one', reasoningEffort: ReasoningEffortId('max') }
+  if (kind === 'header') record(pin)
+  else model.select(pin)
+  await initializeRoleModel(ctx, agent, pin, true)
+  expect(model.current()).toEqual(pin)
+  expect(flush).not.toHaveBeenCalled()
 })
 it('records nothing when unset and fails unavailable routes before recording a selection', async () => {
   const { ctx, agent, resolve, selections } = await fixture()
