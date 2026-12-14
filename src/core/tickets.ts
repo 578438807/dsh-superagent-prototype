@@ -226,6 +226,8 @@ export class Tickets extends EnginePart {
    * Keeps an open ticket's own goal moving: while its frozen done list still has uncovered items and no person is the one it
    * waits on, the host starts the next Assignment with those items as its instruction, instead of leaving the ticket idle
    * until someone prods the worker. Bounded by `CONTINUE_AFTER_MS` and `CONTINUE_LIMIT`, and reset once the list shrinks.
+   * An Assignment that is queued for launch is left alone: it is about to run with everything that waits for it, so the host
+   * talks over nothing that has not started.
    * @returns whether a continuation was started.
    */
   continueGoal(ticketId: string, items: readonly string[]): boolean {
@@ -233,6 +235,10 @@ export class Tickets extends EnginePart {
     if (!ticket || !liveTicket(ticket) || items.length === 0) return false
     // The person the worker waits on, or the one the host is asking a question of, decides the next step; the host does not talk over them.
     if (waitsForPerson(ticket) || ticket.attention) return false
+    const running = runningAssignment(ticket), latest = latestAssignment(ticket)
+    // Ending a queued Assignment to start another would reset its place in the launch queue and replace work that has not
+    // started, which a restart's recovery note or a retry's instruction already covers; its turn comes when it runs.
+    if (!running && latest && latest.state !== 'ended') return false
     const at = this.now()
     const last = ticket.continued
     // A shorter done list means the last continuation made progress, so its count starts over rather than capping a goal that moves.
@@ -244,17 +250,11 @@ export class Tickets extends EnginePart {
     if (ticket.inputs.some(existing => existing.id === input.id)) return false
     ticket.inputs.push(input)
     ticket.undelivered.push(input.id)
-    const running = runningAssignment(ticket)
     if (running) {
       ticket.continued = { at, count: count + 1, remaining: items.length }
       this.repo.tickets.save(ticket)
       this.options.executor.deliver(ticket, running)
     } else {
-      const latest = latestAssignment(ticket)
-      if (latest && latest.state !== 'ended') {
-        this.endAssignment(ticket, latest, 'continued')
-        this.options.executor.stop(ticket, latest, 'continued')
-      }
       const assignment = this.newAssignment(ticket)
       ticket.continued = { at, count: count + 1, remaining: items.length }
       this.repo.tickets.save(ticket)

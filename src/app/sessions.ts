@@ -353,7 +353,7 @@ export class Sessions {
    */
   private pluginTools(agent: Agent, router = false): string[] {
     try {
-      return agent.ctx.tools.schemas().map(schema => schema.name)
+      return agent.ctx.tools.getAll().map(tool => tool.name)
         .filter(name => PLUGIN_PREFIXES.some(prefix => name.startsWith(prefix)) && !PLUGIN_EXCLUDES.includes(name)
           && (!router || ROUTER_MEMORY_TOOLS.includes(name)) && agent.ctx.tools.get(name))
     } catch { return [] }

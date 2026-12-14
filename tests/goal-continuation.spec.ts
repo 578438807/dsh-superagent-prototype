@@ -52,6 +52,22 @@ it('starts a fresh assignment when the earlier one already ended on a blocked re
   expect(continueInputs(ticket.id).length).toBe(1)
 })
 
+it('leaves a queued assignment alone, since it is about to run with everything that waits for it', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归并补测试'), items)
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'The regression is fixed; the test is still missing.', completion: partial })
+  // A host restart queued the next Assignment, whose launch is still in flight: it has not started, so nothing replaces it.
+  const stored = h.runtime.store.tickets.get(ticket.id)!
+  stored.assignments.at(-1)!.state = 'pending'
+  h.runtime.store.tickets.save(stored)
+  h.runtime.supervise()
+  await h.runtime.idle()
+  const after = h.runtime.store.tickets.get(ticket.id)!
+  expect(continueInputs(ticket.id)).toEqual([])
+  expect(after.assignments).toHaveLength(1)
+  expect(after.assignments.at(-1)!.state).not.toBe('ended')
+})
+
 it('continues nothing once the done list is covered, and nothing for a ticket that froze none', async () => {
   h = await startRuntime()
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修回归并补测试'), items)

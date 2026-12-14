@@ -1,6 +1,6 @@
 /** Resolves a role's configured model for each Session as it starts, leaving a route the Session already took as is. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, ModelSelection, ModelSelectionRef } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
 import type { WorkerRoute } from '../core/index.ts'
@@ -28,121 +28,59 @@ const supersedesRoute = (events: readonly { type: string; data: unknown }[]): bo
   return !header?.parentSession && !header?.fork && selection === events[0]
 }
 /**
- * Keeps the effort of the route the step prepared when another listener rewrote it. Step preparation captures one selection
- * object and the loop refuses a request that leaves its route — an effort included ("agent/request proposed reasoning effort
- * … after step preparation fixed …"). A scheduler such as `dsh-thinking-levels` writes that captured object in
- * `agent/pre-step`, which is how a configured `max` silently became `high`. This answer runs after every earlier listener,
- * so it restores the step's own effort; it touches nothing when the payload selection is not on the route given.
+ * Keeps the effort of the route a step prepared when another listener rewrote it. Step preparation captures one selection
+ * object and hands it to prompt assembly and to `agent/pre-step`; a scheduler such as `dsh-thinking-levels` writes that
+ * captured object in `agent/pre-step`, which is how a configured `max` silently became `high`. This answer runs after every
+ * earlier listener, so it restores the effort the step was prepared with; it touches nothing when the step carries no effort.
  */
-function guardStepEffort(agent: Agent, route: () => ModelSelection | undefined): () => void {
-  return agent.ctx.on('agent/pre-step', async (payload, next) => {
-    const decision = await next()
-    const prepared = route()
-    if (prepared?.reasoningEffort === undefined) return decision
-    // `modelSelection` is the object step preparation captured; the published payload type does not name it yet.
-    const selection = (payload as { modelSelection?: ModelSelection }).modelSelection
-    if (selection === undefined || !sameRoute(selection, prepared)
-      || selection.reasoningEffort === prepared.reasoningEffort) return decision
-    selection.reasoningEffort = prepared.reasoningEffort
-    return decision
-  }, { prepend: true })
-}
-/** The route a Session holds, as a selection to guard: the last `model/selection` it took, else its request header. */
-function heldRoute(agent: Agent): ModelSelection | undefined {
-  const kept = runningRoute(agent)
-  return kept === undefined ? undefined : { provider: kept.provider, model: kept.model,
-    ...(kept.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(kept.reasoningEffort) }) }
-}
-/**
- * Routes a Session's steps onto the route the plugin selected for it. The host's selection hook answers for every Session
- * with one shared `current`, so a step of this Session may be handed a route it was not prepared with, which the loop
- * refuses ("use agent.model.select() before step preparation"). This hook runs after it and answers only for its own Agent,
- * with the route that step prepared; until the plugin's seed is retired, it answers that seed alone.
- */
-function useRoleModel(agent: Agent, seed: ModelSelection, route: ModelSelectionRef & { seeded: boolean }): () => void {
-  const own = (selection: ModelSelection | undefined): ModelSelection | undefined =>
-    selection !== undefined && (route.seeded || selection === route.current) ? selection : undefined
+function guardStepEffort(agent: Agent): () => void {
+  // Copied at assembly: the loop hands the same selection object to assembly and to `agent/pre-step`, so a scheduler
+  // rewriting it in pre-step would otherwise rewrite what this compares against.
+  let prepared: ModelSelection | undefined
   const disposers = [
-    agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
-      const selected = own(route.current)
-      const assembled = await next()
-      if (selected) {
-        route.assembled = selected
-        if (selected !== seed) route.seeded = false
-      }
-      return selected
-        ? { ...assembled, variables: { ...assembled.variables, provider: selected.provider, model: selected.model } }
-        : assembled
+    // Assembly runs before the step's listeners, so this reads the selection the step was prepared with, whoever prepends.
+    agent.ctx.on('system-prompt/assemble', (_assembly, context, next) => {
+      const selection = context.modelSelection
+      prepared = selection && { provider: selection.provider, model: selection.model,
+        ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }) }
+      return next()
     }, { prepend: true }),
-    agent.ctx.on('agent/request', async (_payload, next) => {
-      const selected = own(route.assembled)
-      if (!selected) return next()
-      // Everything else comes from the request's own proposal, so `agent/request` still proposes controls such as maxTokens.
-      const proposed = await next()
-      const { reasoningEffort: _inherited, ...others } = proposed
-      return { ...others, provider: selected.provider, model: selected.model,
-        ...(selected.reasoningEffort === undefined ? {} : { reasoningEffort: selected.reasoningEffort }) }
+    agent.ctx.on('agent/pre-step', async (payload, next) => {
+      const decision = await next()
+      if (prepared?.reasoningEffort === undefined) return decision
+      // `modelSelection` is the object step preparation captured; the published payload type keeps it read-only.
+      const selection = (payload as { modelSelection?: ModelSelection }).modelSelection
+      if (selection === undefined || !sameRoute(selection, prepared)
+        || selection.reasoningEffort === prepared.reasoningEffort) return decision
+      selection.reasoningEffort = prepared.reasoningEffort
+      return decision
     }, { prepend: true }),
-    guardStepEffort(agent, () => route.assembled),
   ]
   return () => disposers.forEach(dispose => dispose())
 }
 
 /**
  * Apply a role's configured model to a Session: seed it on a brand-new one before its first request, and on an existing one
- * append a new selection when `changed` says the configuration moved since the Session ran. A DSH Session keeps the selection
+ * record a new selection when `changed` says the configuration moved since the Session ran. A DSH Session keeps the selection
  * it holds, so a changed `executor.model` would otherwise never reach a worker that starts again. A pick a person made in the
  * Session's own turn, and a selection the Session carried into this one, are kept.
+ *
+ * The route is recorded through `agent.model.select()`, the host's own per-Session selection: the loop reads it when it
+ * prepares each step, and it refuses an `agent/request` that leaves the route a step was prepared with. Nothing here writes
+ * the global DSH default.
  */
 export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null, changed = false): Promise<void> {
   const events = agent.session.snapshotEvents()
-  const selection = events.find(event => event.type === 'model/selection')
-  let selected: ModelSelection | undefined
-  let appended = false
-  if (model && changed && (selection || agent.session.requestHeader()) && supersedesRoute(events)) {
+  const held = events.some(event => event.type === 'model/selection') || agent.session.requestHeader() !== undefined
+  const moves = model !== null && (!held || (changed && supersedesRoute(events)))
+  if (moves) {
     const current = await resolveRoleModel(ctx, model)
-    const running = events.filter(event => event.type === 'model/selection').at(-1)?.data as ModelSelection | undefined
-      ?? agent.session.requestHeader()?.config
-    // A changed effort alone moves the Session as well: max and high are different work, not the same route.
-    if (!running || !sameRoute(running, current) || running.reasoningEffort !== current.reasoningEffort) {
-      agent.session.append('model/selection', current)
-      appended = true
-    }
-    selected = current
+    // The host appends nothing when the Session already holds this exact route, effort included.
+    agent.model.select(current)
+    if (agent.session.snapshotEvents().length !== events.length) await ctx.sessionPersistence.flush()
   }
-  // A Session that already ran keeps its route, but a scheduler may still rewrite the effort of one of its steps.
-  if (!selected && (agent.session.requestHeader() || selection)) {
-    agent.ctx.effect(() => guardStepEffort(agent, () => heldRoute(agent)))
-    return
-  }
-  if (!model) return
-  if (!selected) {
-    selected = await resolveRoleModel(ctx, model)
-    // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
-    agent.session.append('model/selection', selected)
-    appended = true
-  }
-  const route: ModelSelectionRef & { seeded: boolean } = { current: selected, assembled: undefined, seeded: true }
-  // A step keeps the route it captured at prompt assembly: a later selection moves the Session's next step, never the current
-  // one, and the loop refuses a request that would leave its prepared route — an effort included.
-  agent.ctx.effect(() => useRoleModel(agent, selected, route))
-  agent.ctx.effect(() => {
-    const disposers = [
-      agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
-        const result = await next()
-        return { ...result, variables: { ...result.variables, provider: selected.provider, model: selected.model } }
-      }, { prepend: true }),
-      ctx.on('session/event', (session, event) => {
-        if (session !== agent.session || event.type !== 'model/selection') return
-        const next = event.data as ModelSelection | undefined
-        // The Session ran under the seed, so the Plugin no longer answers for its steps; a person's pick does.
-        if (next === selected) route.seeded = false
-        else if (next) { route.current = next; route.seeded = true }
-      }),
-    ]
-    return () => disposers.forEach(dispose => dispose())
-  })
-  if (appended) await ctx.sessionPersistence.flush()
+  // A Session that keeps its route, or one this call just moved, still has to survive a scheduler rewriting a step's effort.
+  if (held || moves) agent.ctx.effect(() => guardStepEffort(agent))
 }
 
 /**

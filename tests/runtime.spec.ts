@@ -229,9 +229,9 @@ beforeEach(async () => {
           const own = scope === agents.get(sessionId)
           return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
         },
-        // The global view as `schemas` reports it: what the profile registered, an MCP server's tools included. A tool
-        // whose plugin went away stays in the schema list while `get` no longer answers for it.
-        schemas: () => [...inherited, ...unavailableTools].map(name => ({ name })),
+        // The global view as `getAll` reports it: what the profile registered, an MCP server's tools included. A tool
+        // whose plugin went away stays in the list while `get` no longer answers for it.
+        getAll: () => [...inherited, ...unavailableTools].map(name => ({ name })),
         restrict: vi.fn((rule: { allow: string[] }) => {
           if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
           restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
@@ -247,12 +247,17 @@ beforeEach(async () => {
           return at >= 0
         }) }
       const modelEvents: { type: string; data: unknown }[] = []
+      const session = { id: sessionId, header: { agentPreset }, snapshotEvents: () => [...modelEvents], requestHeader: () => undefined,
+        append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }
+      // The host's per-Session selection, which records a `model/selection` event the loop reads when it prepares a step.
+      const model = { current: () => modelEvents.filter(event => event.type === 'model/selection').at(-1)?.data,
+        select: vi.fn((selection: unknown) => { session.append('model/selection', selection) }) }
       const deliver = (mode: 'queue' | 'steer') => vi.fn((message: UserMessage) => {
         inbox[mode === 'queue' ? 'nextTurn' : 'nextStep'].push(message)
         deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
         agents.get(sessionId)!.status = 'running'
       })
-      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
+      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session, model, cancel: vi.fn(), whenIdle: async () => {} } as never)
       bindScopeParent(agents.get(sessionId)!, preset)
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }), rename: vi.fn(async () => {}),
@@ -1193,7 +1198,7 @@ it('passes team text with template braces to every Session literally, without re
   const { sessionId } = await acceptedTicket()
   for (const id of [runtime.masterId, sessionId]) {
     const section = sections.get(id)!
-    const text = renderPrompt({ sections: [{ name: section.name, text: section.text({}), interpolate: section.interpolate }], contexts: [], tools: [], variables: {} })
+    const text = renderPrompt({ sections: [{ name: section.name, order: 0, text: section.text({}), interpolate: section.interpolate }], contexts: [], tools: [], variables: {}, systemUpdates: () => [] })
     expect(text).toContain(braces)
   }
 })
