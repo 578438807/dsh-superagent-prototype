@@ -3,8 +3,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { dirname } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { declaredTools } from '../core/capabilities.ts'
@@ -43,7 +45,71 @@ export interface SessionsHost {
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
  * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
+interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; mainTurn?: MainTurn; subagent?: true }
+
+type StatusPage = { text?: string; total_chars?: number; items?: unknown[]; next_offset?: number | null }
+
+// Shrinking a page does not reveal new information. A changed length or a newly missing next page does.
+function alreadyRead(previous: StatusPage | undefined, page: StatusPage): boolean {
+  if (!previous) return false
+  if (page.text !== undefined) return previous.total_chars === page.total_chars && !!previous.text?.startsWith(page.text)
+  if (page.items && previous.items && page.items.length < previous.items.length && page.next_offset != null) {
+    return isDeepStrictEqual(previous.items.slice(0, page.items.length), page.items)
+  }
+  return isDeepStrictEqual(previous, page)
+}
+
+/** Only successful, entirely unchanged status batches can end a main turn. Keep one opportunity to answer after the warning. */
+class MainTurn {
+  private readonly pages = new Map<string, StatusPage>()
+  private remaining = 0
+  private fresh = false
+  private warned = false
+  emptyFailure?: number
+  recovered = false
+
+  observe(event: SessionEvent): void {
+    if (event.type === 'assistant/attempt') {
+      const { step, stream } = event.data
+      this.emptyFailure = stream.length && stream.every(record => record.type === 'chunk' &&
+        (record.chunk.type === 'usage' || record.chunk.type === 'finish')) ? step : undefined
+      return
+    }
+    if (event.type !== 'assistant/message' && event.type !== 'user/message') return
+    if (event.type === 'user/message' && ['time-context', 'repeat-tool-reminder'].includes(event.data.source.kind)) return
+    const calls = event.type === 'assistant/message' ? event.data.message.content.filter(block => block.type === 'tool-call') : []
+    this.remaining = calls.every(call => call.name === 'orchestrator_read') ? calls.length : 0
+    this.fresh = false
+    if (event.type === 'user/message' || calls.some(call => call.name.startsWith('orchestrator_') && call.name !== 'orchestrator_read')) {
+      this.pages.clear()
+      this.warned = false
+    }
+  }
+
+  read(args: unknown, value: unknown, conclude: () => void): unknown {
+    if (!this.remaining) return value
+    const { resource, offset } = args as { resource: string; offset: number }
+    const name = resource.replace(/^task\//, 'ticket/')
+    if (!/^(tickets|triggers|settings\/pause|ticket\/[^/]+(\/(result|transcript|assignments|inputs))?)$/.test(name)) {
+      this.remaining = 0
+      return value
+    }
+    const page = value as StatusPage
+    const key = `${name}:${offset}`
+    if (!alreadyRead(this.pages.get(key), page)) {
+      this.pages.set(key, page)
+      this.fresh = true
+      this.warned = false
+    }
+    if (--this.remaining || this.fresh) return value
+    if (this.warned) {
+      conclude()
+      return { ...page, unchanged: 'No new status. This turn ends here.' }
+    }
+    this.warned = true
+    return { ...page, unchanged: `Answer any pending question now. Another unchanged poll will end this turn. ${NO_WAIT}` }
+  }
+}
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
@@ -150,8 +216,24 @@ export class Sessions {
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
       if (!agent || !binding || binding.subagent) return
+      if (agent.id === this.host.masterId) {
+        if (event.type === 'turn/start') binding.mainTurn = new MainTurn()
+        if (event.type === 'turn/end') binding.mainTurn = undefined
+        binding.mainTurn?.observe(event)
+      }
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
+    })
+    // The gateway can report a remote abort with no model output. Retry the request inside its step, never the turn.
+    ctx.on('agent/request-error', async ({ agent, provider, failure, step, signal, retryPolicy }, next) => {
+      const turn = this.bindings.get(agent)?.mainTurn
+      if (!turn || provider !== 'magpie' || failure.code !== 'PI_AI_ERROR' ||
+        failure.message !== '商汤小浣熊: client has aborted request (HTTP 499, 999990)') return next()
+      if (signal.aborted || turn.recovered || turn.emptyFailure !== step || retryPolicy?.mode === 'normal' && !retryPolicy.maxRetries) return
+      turn.recovered = true
+      const stop = AbortSignal.any([signal, this.host.lifetime])
+      await delay(1500, undefined, { signal: stop }).catch(() => {})
+      if (!stop.aborted && this.bindings.get(agent)?.mainTurn === turn) return { kind: 'retry' }
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
@@ -262,7 +344,12 @@ export class Sessions {
           return image ? [text, { type: 'image' as const, attachment: image }] : [text]
         } },
         // The model is shown `schema`; a tool that also takes what the contract does not declare parses with its `accept`.
-        execute: (args, execution) => execute((accept ?? schema).parse(args) as z.infer<typeof schema>, execution.signal) }))
+        execute: async (args, execution) => {
+          const parsed = (accept ?? schema).parse(args) as z.infer<typeof schema>
+          const value = await execute(parsed, execution.signal)
+          if (name !== 'orchestrator_read' || !binding.mainTurn || execution.signal.aborted) return value
+          return binding.mainTurn.read(parsed, value, () => execution.concludeTurn())
+        } }))
     }
   }
   /** Returns `sessionId`'s active model-budget retry state (`{ model_retry }`) for status listings, or `{}` when not waiting on one. */
