@@ -457,6 +457,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
+| `tests/main-loop.spec.ts` | Unchanged status batches, incoming messages and bounded recovery of an empty model request in the main Session |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/tools-declaration.spec.ts` | A task file's tool declaration: parsing and expansion, the declaration fixed on a Ticket and inherited by its workers, and a worker's recorded request, which grants nothing |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
@@ -546,6 +547,10 @@ The main Session also has DeepSeek Harness's `skill`, `bash`, `read`, `read_imag
 New main Sessions use `dsh-superagent-router` (`ROUTER_PRESET`). Shell commands and job waits return after 5 seconds. If the Web UI selects another preset before the first turn, `Sessions` restores this preset, or `WORKER_PRESET` for a worker.
 
 The `noWait` guard in `src/app/sessions.ts` refuses main-Session shell commands that invoke `sleep` at a command position, shell `timeoutMs` above 30 seconds, and `job_output` waits above 5 seconds. Reports and job results arrive automatically, so waiting only delays incoming candidates.
+
+`MainTurn` compares successful status reads in one main Session turn. A batch that only repeats known pages warns the model to answer pending questions. A second such batch concludes the turn through the last successful tool result. A new page, changed status, orchestration action or incoming message restores the opportunity to read. Clock and repeat-tool reminders carry no new work. The host retains queued messages. Workers do not use this guard.
+
+For Magpie's specific remote 499 (999990), a recorded attempt containing only usage or finish events permits one retry of the same model request per main turn. Partial output, cancellation and disabled retries prevent that recovery. No completed step is dispatched again.
 
 Existing main Sessions on `standard` also need explicit timeouts for foreground commands and job waits; otherwise that preset's defaults hold the step for 60 and 30 seconds respectively. The host determines the current preset through `presetForSession`, falls back to the Session projection or header, and assumes `standard` if it cannot read the value.
 
