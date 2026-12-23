@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process'
+import { commitEvidence } from './fixtures/evidence.ts'
 /**
  * The four-questions gate's ledger reader. A repository writes its tool-search ledger as a document (`{ rows: [...] }`),
  * while the gate originally accepted only a bare array root, so every real ledger failed with `no valid tool-search
@@ -30,9 +32,10 @@ function writeArtifact() {
   writeFileSync(join(root, 'outputs', 'four-questions', `${TICKET}.json`), JSON.stringify(ARTIFACT, null, 2))
 }
 
-function writeLedger(document: unknown) {
+function writeLedger(document: unknown, commit = true) {
   mkdirSync(join(root, 'catalog'), { recursive: true })
   writeFileSync(join(root, 'catalog', 'tool-search-ledger.json'), JSON.stringify(document, null, 2))
+  if (commit) commitEvidence(root, TICKET)
 }
 
 it('passes the object document a repository writes, whose rows carry the ticket', () => {
@@ -73,4 +76,19 @@ it('reports the artifact itself when it is missing, before reading any ledger', 
   writeLedger({ rows: [ROW] })
   rmSync(join(root, 'outputs', 'four-questions', `${TICKET}.json`), { force: true })
   expect(checkFourQuestions(root, TICKET).reasons[0]).toContain('missing or invalid')
+})
+
+it('requires a commit for both inputs, including changes hidden by restoring only the working copy', () => {
+  writeLedger([ROW], false)
+  const blocked = () => expect(checkFourQuestions(root, TICKET).reasons[0]).toContain('BLOCKED_UNCOMMITTED')
+  blocked()
+  commitEvidence(root, TICKET)
+  expect(checkFourQuestions(root, TICKET).passed).toBe(true)
+  writeLedger({ rows: [ROW] }, false)
+  blocked()
+  execFileSync('git', ['add', 'catalog/tool-search-ledger.json'], { cwd: root })
+  writeLedger([ROW], false)
+  blocked()
+  writeLedger({ rows: [ROW] })
+  expect(checkFourQuestions(root, TICKET).passed).toBe(true)
 })

@@ -22,6 +22,7 @@
  * always fails — a subset relation over nothing is vacuously true and nearly always means a wrong selector or an upstream
  * artifact that produced nothing — and `allow-empty` is the only thing that excuses it, with or without a comparator.
  */
+import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import type { Rule } from '../policy.ts'
@@ -382,7 +383,24 @@ function ledgerHint(ledger: unknown, ticketId: string): string {
 export function checkFourQuestions(cwd: string, ticketId: string): Verdict {
   const fail = (reason: string): Verdict => ({ passed: false, reasons: [reason], invalid: [] })
   const file = absolute(`outputs/four-questions/${ticketId}.json`, cwd)
-  const doc = readJson(file) as Record<string, any> | undefined
+  const ledgerFile = absolute('catalog/tool-search-ledger.json', cwd)
+  const git = (...args: string[]) => execFileSync('git', ['--no-replace-objects', '--literal-pathspecs', ...args],
+    { cwd, timeout: 10000, maxBuffer: 32 * 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  if (!existsSync(file)) return fail(`four-questions: BLOCKED_UNCOMMITTED: missing or invalid ${file}`)
+  let doc, ledger
+  try {
+    const head = git('rev-parse', '--verify', 'HEAD').toString().trim()
+    const read = (path: string) => {
+      const data = git('cat-file', 'blob', `${head}:${path}`)
+      if (git('diff', '--cached', '--name-only', head, '--', path).length || !data.equals(readFileSync(absolute(path, cwd))))
+        throw new Error('uncommitted evidence')
+      return JSON.parse(data.toString('utf8'))
+    }
+    doc = read(`outputs/four-questions/${ticketId}.json`)
+    ledger = read('catalog/tool-search-ledger.json')
+  } catch {
+    return fail('four-questions: BLOCKED_UNCOMMITTED: commit both inputs and verify Git access and JSON')
+  }
   if (!doc) return fail(`four-questions: missing or invalid ${file}`)
   if (doc.ticket !== ticketId) return fail(`four-questions: ticket must be ${ticketId}`)
   if (typeof doc.at !== 'string' || !doc.at.trim()) return fail('four-questions: at is required')
@@ -410,8 +428,6 @@ export function checkFourQuestions(cwd: string, ticketId: string): Verdict {
   if (typeof doc.q4_self_build?.needed !== 'boolean')
     return fail('four-questions: q4_self_build.needed must be boolean')
 
-  const ledgerFile = absolute('catalog/tool-search-ledger.json', cwd)
-  const ledger = readJson(ledgerFile)
   const recorded = Boolean(ledgerRows(ledger)?.some(row => validRow(row, ticketId)))
   if (!recorded) return fail(`four-questions: no valid tool-search ledger for ${ticketId} in ${ledgerFile}${ledgerHint(ledger, ticketId)}`)
   return { passed: true, reasons: [], invalid: [] }

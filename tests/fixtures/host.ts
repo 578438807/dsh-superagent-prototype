@@ -1,3 +1,4 @@
+import { commitEvidence } from './evidence.ts'
 /**
  * In-memory DSH host fixture (as in tests/runtime.spec.ts) running a configured Runtime with GitHub and Feishu sources,
  * allowed member Alice (`ou_alice`), listened chat `oc_team`, and `auto` eval mode. Stop it with `stop()`.
@@ -152,6 +153,7 @@ export function seedFourQuestions(ticketId: string, cwd: string, shape: 'documen
   mkdirSync(join(cwd, 'catalog'), { recursive: true })
   const rows = [{ ticket: ticketId, at: new Date().toISOString(), queries: [{ where: 'fixture catalog', keywords: ['four questions'], hits: 1, shortlist: ['fixture catalog'] }] }]
   writeFileSync(join(cwd, 'catalog', 'tool-search-ledger.json'), JSON.stringify(shape === 'array' ? rows : { note: 'fixture ledger', rows, queries: [], notes: [] }, null, 2))
+  commitEvidence(cwd, ticketId)
 }
 
 export async function startRuntime(seed?: (store: Store) => void, directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))) {
