@@ -292,7 +292,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         const moved = await host.sessions.applyRoute(ticket)
         return { ...routed(host, { reason: model ? `Pinned ${routeText(model)} for this ticket` : 'Cleared the pin; the ticket follows the shared executor model',
           ticketId: ticket.id }),
-          model: ticket.model ?? null, session_moved: moved, ...(moved ? {} : { applies: 'at the next launch of the ticket\'s worker' }) }
+          model: ticket.model ?? null, session_moved: moved, ...(moved ? {} : { applies: 'at launch of the ticket\'s worker, including a launch still in workspace preparation' }) }
       },
     }),
     tool({

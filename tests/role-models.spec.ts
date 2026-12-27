@@ -108,6 +108,15 @@ it('moves a Session onto the pinned route of its ticket even though no setting c
   await initializeRoleModel(ctx, agent, { provider: 'magpie', model: 'aws-quick/smart', reasoningEffort: 'high' }, true)
   expect(selections().at(-1)).toEqual({ provider: 'magpie', model: 'aws-quick/smart', reasoningEffort: 'high' })
 })
+it('moves a pre-turn seed selection that follows host preset events, not only events[0]', async () => {
+  const { ctx, agent, model, selections } = await fixture()
+  agent.session.append('permission/preset', { preset: 'danger-full-access' })
+  agent.session.append('permission/preset', { preset: 'danger-full-access' })
+  agent.session.append('model/selection', { provider: 'magpie', model: 'group/dsh-default', reasoningEffort: ReasoningEffortId('high') })
+  await initializeRoleModel(ctx, agent, { provider: 'magpie-responses', model: 'codex/gpt-6.3-astra', reasoningEffort: 'max' }, true)
+  expect(model.current()).toEqual({ provider: 'magpie-responses', model: 'codex/gpt-6.3-astra', reasoningEffort: ReasoningEffortId('max') })
+  expect(selections()).toHaveLength(2)
+})
 it('keeps the model a person picked in the Session before a settings change reached it', async () => {
   const { ctx, agent, resolve, record, selections } = await fixture()
   await initializeRoleModel(ctx, agent, { provider: 'worker', model: 'old' })

@@ -4,8 +4,8 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { key, latestAssignment, latestReport, liveTicket, reportEnded, runningAssignment, threadKey, waitsForPerson, workerStall } from '../core/index.ts'
-import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger, WorkerStall }
+import { key, latestAssignment, latestReport, liveTicket, reportEnded, routeDiffers, routeText, runningAssignment, threadKey, waitsForPerson, workerStall } from '../core/index.ts'
+import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger, WorkerRoute, WorkerStall }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
@@ -16,6 +16,7 @@ import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
+import { resolveRoleModel, runningRoute } from '../app/role-models.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 
@@ -489,13 +490,28 @@ export class DshExecutor implements Executor {
       if (!current()) return
     }
     if (!current()) return
+    // A pin (or other ticket edit) can land in the store while `prepareDirectory` runs: `launchQueued` read `ticket` before
+    // that await, and `orchestrator_ticket_model` cannot move a Session that does not exist yet. Re-read before `ensure` so
+    // the launch seeds the current pin instead of the default executor model.
+    ticket = this.host.store.tickets.get(ticket.id) ?? ticket
     const sessionId = workerSessionId(ticket.id)
-    // `changed: true` on every launch, not only when this process saw `executor.model` move: the worker Session keeps the route
-    // it took when it was first created, and a Session outlives a process (and a bundle reload), so the route the Session holds
-    // is the only durable record of what it was launched with. `initializeRoleModel` compares that route with the current
-    // setting and appends a selection only when they differ, which makes this idempotent and keeps a person's pick in place.
+    // `changed: true` on every launch so a ticket's pinned route is applied onto its Session before its assignment runs.
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker', true, ticket.model)
     if (!current()) return
+    // Check the route the Session will actually use before sending the assignment prompt: a mismatch caught here costs
+    // zero model calls, whereas the delivery-time `routeDiffers` gate only sees it after the whole turn has run.
+    const pinned = ticket.model
+    if (pinned) {
+      const chosen = (): WorkerRoute | undefined => agent.model.current() ?? runningRoute(agent)
+      const matches = (route: WorkerRoute | undefined): boolean =>
+        !!route && !routeDiffers(pinned, route) && (!pinned.reasoningEffort || route.reasoningEffort === pinned.reasoningEffort)
+      if (!matches(chosen())) {
+        try { agent.model.select(await resolveRoleModel(this.host.context, pinned)) } catch { /* Reported below with both routes. */ }
+        if (!matches(chosen())) {
+          throw new Error(`Launch model mismatch on ${sessionId}: ticket requires ${routeText(pinned)} but worker Session is on ${chosen() ? routeText(chosen()!) : 'no model'}`)
+        }
+      }
+    }
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)
     if (!current()) return

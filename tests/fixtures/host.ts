@@ -234,7 +234,8 @@ export async function startRuntime(seed?: (store: Store) => void, directory = mk
       })
       const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
       // The host's per-Session selection, which records a `model/selection` event the loop reads when it prepares a step.
-      const model = { current: () => undefined, select: vi.fn((selection: unknown) => { session.append('model/selection', selection) }) }
+      let currentModel: unknown
+      const model = { current: () => currentModel, select: vi.fn((selection: unknown) => { currentModel = selection; session.append('model/selection', selection) }) }
       let status = 'idle'
       const idle: (() => void)[] = []
       // A cancel drops the inbox unless kept, and the turn it stops ends a moment later, which DSH says.
