@@ -22,10 +22,12 @@ const sameRoute = (left: { provider: string; model: string }, right: { provider:
 const supersedesRoute = (events: readonly { type: string; data: unknown }[]): boolean => {
   if (events.some(event => event.type === 'user/message' && (event.data as { source?: { kind?: string } }).source?.kind === 'user')) return false
   if (events.some(event => event.type === 'request/header')) return true
-  // Nothing ran yet: the seed is the first selection, which some other Session's log may have carried along.
+  // Nothing ran yet: this is a pre-turn seed selection unless lineage carries it from another Session.
   const selection = events.find(event => event.type === 'model/selection')
   const header = events.find(event => event.type === 'session/header')?.data as { parentSession?: string; fork?: string } | undefined
-  return !header?.parentSession && !header?.fork && selection === events[0]
+  // Host-created sessions write permission/sandbox/team events before the seed `model/selection`, so it is rarely `events[0]`;
+  // without a human message, a request or a parent/fork lineage, any recorded selection is still a pre-turn seed.
+  return !header?.parentSession && !header?.fork && selection !== undefined
 }
 /**
  * Keeps the effort of the route a step prepared when another listener rewrote it. Step preparation captures one selection
